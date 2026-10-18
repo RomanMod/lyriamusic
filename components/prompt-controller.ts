@@ -16,6 +16,12 @@ import type { WeightSlider } from './weight-slider';
 @customElement('prompt-controller')
 export class PromptController extends LitElement {
   static override styles = css`
+    :host {
+      display: block;
+      height: 100%;
+      contain: layout style paint;
+      transform: translateZ(0);
+    }
     .prompt {
       position: relative;
       height: 100%;

@@ -1972,14 +1972,28 @@ export class SettingsController extends LitElement {
     const playIcon = this.isVinylPlaying ? svg`<path d="M6 6 H 18 V 18 H 6 Z" />` : svg`<path d="M8 5 V 19 L 19 12 Z" />`;
     return html`
       <div class="effect-group">
-        <h4>Vinyl Player</h4>
-        <div class="setting checkbox-setting"><input type="checkbox" id="silenceFillerEnabled" .checked=${this.silenceFillerEnabled} @input=${this.handleVinylInputChange} /><label for="silenceFillerEnabled">Fill Silence</label></div>
-        <div class="setting checkbox-setting"><input type="checkbox" id="vinylLoopEnabled" .checked=${this.vinylLoopEnabled} @input=${this.handleVinylInputChange} /><label for="vinylLoopEnabled">Loop Vinyl</label></div>
+        <h4>📻 Виниловый проигрыватель (Vinyl Player)</h4>
+        <div style="font-size: 11px; color: var(--color-text-secondary, #94a3b8); margin-bottom: 8px; line-height: 1.4;">
+          Мягкий атмосферный треск винила для заполнения тишины и плавного кроссфейда при автопереподключении потока.
+        </div>
+        <div class="setting checkbox-setting">
+          <input type="checkbox" id="silenceFillerEnabled" .checked=${this.silenceFillerEnabled} @input=${this.handleVinylInputChange} />
+          <label for="silenceFillerEnabled" title="Плавный переход в треск винила при обрыве потока или тишине">Атмосферный винил при паузах / переподключении (Fill Silence)</label>
+        </div>
+        <div class="setting checkbox-setting">
+          <input type="checkbox" id="vinylLoopEnabled" .checked=${this.vinylLoopEnabled} @input=${this.handleVinylInputChange} />
+          <label for="vinylLoopEnabled">Зациклить винил (Loop Vinyl)</label>
+        </div>
         <div class="setting">
-          <label for="vinylVolume">Volume<span>${this.vinylVolume.toFixed(2)}</span></label>
+          <label for="vinylVolume">Громкость винила<span>${this.vinylVolume.toFixed(2)}</span></label>
           <input type="range" id="vinylVolume" min="0" max="1" step="0.01" .value=${String(this.vinylVolume)} @input=${this.handleVinylInputChange} />
         </div>
-        <div class="setting"><button class="vinyl-play-button" @click=${this.handleVinylPlayToggle}><svg viewBox="0 0 24 24">${playIcon}</svg></button></div>
+        <div class="setting">
+          <button class="vinyl-play-button" @click=${this.handleVinylPlayToggle} title="Включить / остановить треск винила вручную">
+            <svg viewBox="0 0 24 24">${playIcon}</svg>
+            <span style="font-size: 12px; margin-left: 8px;">${this.isVinylPlaying ? 'Остановить винил' : 'Слушать винил вручную'}</span>
+          </button>
+        </div>
       </div>
     `;
   }

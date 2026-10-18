@@ -166,9 +166,7 @@ class PromptDj extends LitElement {
       width: clamp(34px, 4.5vmin, 44px);
       height: clamp(34px, 4.5vmin, 44px);
       border-radius: 50%;
-      background: rgba(18, 22, 34, 0.9);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
+      background: #181d2e;
       border: 1px solid rgba(255, 255, 255, 0.2);
       color: #fff;
       font-size: clamp(22px, 3vmin, 28px);
@@ -180,9 +178,10 @@ class PromptDj extends LitElement {
       cursor: pointer;
       opacity: 0;
       pointer-events: none;
-      transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.6), 0 0 1px rgba(255, 255, 255, 0.2);
+      transition: opacity 0.2s ease, transform 0.2s ease, background 0.2s ease, border-color 0.2s ease;
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.6);
       user-select: none;
+      will-change: transform, opacity;
     }
     .prompts-nav-btn.visible {
       opacity: 0.95;
@@ -213,8 +212,9 @@ class PromptDj extends LitElement {
       pointer-events: none;
       z-index: 15;
       opacity: 0;
-      transition: opacity 0.3s ease;
+      transition: opacity 0.2s ease;
       border-radius: 8px;
+      will-change: opacity;
     }
     .prompts-edge-shadow-left {
       left: 0;
@@ -232,16 +232,18 @@ class PromptDj extends LitElement {
       display: flex;
       flex-direction: row;
       align-items: flex-end;
+      justify-content: safe center;
       flex-shrink: 1;
       height: 100%;
       gap: 1.5vmin;
-      padding: 0.5vmin 1vmin 1vmin 1vmin;
+      padding: 0.5vmin 1.5vmin 1vmin 1.5vmin;
       overflow-x: auto;
       overscroll-behavior-x: contain;
       touch-action: pan-x;
+      -webkit-overflow-scrolling: touch;
+      contain: layout style;
       scrollbar-width: thin;
       scrollbar-color: rgba(82, 0, 255, 0.6) rgba(15, 23, 42, 0.5);
-      scroll-behavior: smooth;
     }
     #prompts-container.is-grabbing {
       cursor: grabbing !important;
@@ -265,13 +267,6 @@ class PromptDj extends LitElement {
     #prompts-container::-webkit-scrollbar-thumb:hover {
       background: linear-gradient(90deg, #7028ff, #4effeb);
       box-shadow: 0 0 12px rgba(42, 246, 222, 0.6);
-    }
-    /* Add pseudo-elements for centering while keeping elements visible when scrolling */
-    #prompts-container::before,
-    #prompts-container::after {
-      content: '';
-      flex: 1; /* Distribute remaining space */
-      min-width: 0.5vmin; /* Ensure some space even if only one item */
     }
     .add-prompt-button-container {
       display: flex;
@@ -318,7 +313,9 @@ class PromptDj extends LitElement {
       max-height: 80vmin; /* Max height for a prompt controller */
       min-width: clamp(86px, 17vmin, 130px);
       max-width: clamp(100px, 21vmin, 160px);
-      flex: 1; /* Allow prompt to grow if few prompts, but also shrink */
+      flex: 1 0 auto;
+      contain: content;
+      transform: translateZ(0);
     }
     .volume-control-container {
       display: flex;
@@ -562,6 +559,14 @@ class PromptDj extends LitElement {
     .stabilizer-container.screen-active input:checked + .slider {
       background-color: #0284c7;
     }
+    .stabilizer-container.continuous-active label {
+      color: #c084fc;
+      text-shadow: 0 0 6px rgba(192, 132, 252, 0.4);
+      font-weight: 600;
+    }
+    .stabilizer-container.continuous-active input:checked + .slider {
+      background-color: #9333ea;
+    }
   `;
 
   @property({
@@ -653,7 +658,7 @@ class PromptDj extends LitElement {
   private bufferCheckInterval?: number;
   private isStabilizerFadingOut = false;
 
-  // Continuous Playback / Reconnection
+  // Continuous Playback / Reconnection / Silence Detection
   @state() private continuousPlaybackEnabled = true;
   private reconnectionAttempt = 0;
   private reconnectionTimerId?: number;
@@ -663,6 +668,14 @@ class PromptDj extends LitElement {
   @state() private autoRestartCountdown: number | null = null;
   private autoRestartTimerId?: number;
   private autoRestartCountdownIntervalId?: number;
+  
+  // Realtime audio stream spectrum analyser for silence & underrun detection
+  private musicAnalyserNode!: AnalyserNode;
+  private musicTimeDomainData = new Float32Array(512);
+  private musicFrequencyData = new Uint8Array(256);
+  private lastAudioChunkReceivedTimestamp = 0;
+  private consecutiveSilenceCount = 0;
+  @state() private isSeamlessRecovering = false;
   // Background Audio Anchor & Screen WakeLock (for lockscreen / screen-off playback)
   private silentAudioElement: HTMLAudioElement | null = null;
   private wakeLockSentinel: any = null;
@@ -1177,9 +1190,12 @@ class PromptDj extends LitElement {
 
   private async _setupVinylPlayer() {
     try {
-        this.vinylGainNode = this.audioContext.createGain();
-        this.vinylGainNode.gain.value = this.vinylVolume;
-        this.vinylGainNode.connect(this.audioContext.destination);
+        if (!this.vinylGainNode) {
+          this.vinylGainNode = this.audioContext.createGain();
+          const effectiveVolume = (this.isMuted ? 0 : this.masterVolume) * this.vinylVolume;
+          this.vinylGainNode.gain.value = effectiveVolume;
+          this.vinylGainNode.connect(this.audioContext.destination);
+        }
 
         const vinylUrl = `${import.meta.env.BASE_URL}vinil.mp3`;
         const response = await fetch(vinylUrl);
@@ -1188,14 +1204,24 @@ class PromptDj extends LitElement {
         }
         const arrayBuffer = await response.arrayBuffer();
         this.vinylAudioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+        djLog('success', 'Vinyl sound loaded and decoded successfully.');
     } catch (error) {
         if (ENABLE_LOGGING) console.error('Failed to load vinyl sound:', error);
-        this.toastMessage.show('Ошибка: Не удалось загрузить vinil.mp3.');
+        this.toastMessage?.show('Ошибка: Не удалось загрузить vinil.mp3.');
     }
   }
 
-  private _playVinyl(fadeInDuration = 0) {
-    if (this.vinylSourceNode || !this.vinylAudioBuffer) return;
+  private _playVinyl(fadeInDuration = 0, asSilenceBridge = false) {
+    if (this.vinylSourceNode || !this.vinylAudioBuffer) {
+      if (!this.vinylAudioBuffer) {
+        this._setupVinylPlayer().then(() => {
+          if (this.vinylAudioBuffer && !this.vinylSourceNode) {
+            this._playVinyl(fadeInDuration, asSilenceBridge);
+          }
+        });
+      }
+      return;
+    }
 
     // Clear any pending fade out, so we can start immediately
     if (this.vinylFadeOutTimerId) {
@@ -1203,45 +1229,46 @@ class PromptDj extends LitElement {
       this.vinylFadeOutTimerId = undefined;
     }
 
-    this.audioContext.resume();
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+
     this.vinylSourceNode = this.audioContext.createBufferSource();
     this.vinylSourceNode.buffer = this.vinylAudioBuffer;
-    this.vinylSourceNode.loop = this.vinylLoopEnabled;
+    // When playing as silence bridge, ALWAYS loop so the atmosphere never abruptly cuts!
+    this.vinylSourceNode.loop = asSilenceBridge ? true : this.vinylLoopEnabled;
     this.vinylSourceNode.connect(this.vinylGainNode);
 
     // Handle fade-in
+    const targetVolume = Math.max(0.0001, (this.isMuted ? 0 : this.masterVolume) * this.vinylVolume);
     this.vinylGainNode.gain.cancelScheduledValues(this.audioContext.currentTime);
     if (fadeInDuration > 0) {
         this.vinylGainNode.gain.setValueAtTime(0.0001, this.audioContext.currentTime);
-        this.vinylGainNode.gain.linearRampToValueAtTime(this.vinylVolume, this.audioContext.currentTime + fadeInDuration);
+        this.vinylGainNode.gain.linearRampToValueAtTime(targetVolume, this.audioContext.currentTime + fadeInDuration);
     } else {
-        this.vinylGainNode.gain.setValueAtTime(this.vinylVolume, this.audioContext.currentTime);
+        this.vinylGainNode.gain.setValueAtTime(targetVolume, this.audioContext.currentTime);
     }
 
     try {
         this.vinylSourceNode.start(0);
+        djLog('info', `Vinyl started: fadeIn=${fadeInDuration}s, loop=${this.vinylSourceNode.loop}, asSilenceBridge=${asSilenceBridge}`);
     } catch (e) {
         if (ENABLE_LOGGING) console.error("Error starting vinyl audio:", e);
-        this.toastMessage.show('Браузер заблокировал звук винила.');
-        this.vinylSourceNode = null; // Clean up on failure
-        return; // Don't set onended handler
+        this.toastMessage?.show('Браузер заблокировал звук винила.');
+        this.vinylSourceNode = null;
+        return;
     }
 
-    // This handles the state update when the sound finishes naturally (and is not looped)
     this.vinylSourceNode.onended = () => {
-        // Only update state if it was a manual play that ended.
-        // The check for `!this.vinylSourceNode.loop` ensures looped sounds don't trigger this.
         if (this.isVinylPlaying && !this.vinylSourceNode?.loop) {
              this.isVinylPlaying = false;
         }
-        // Always clear the node reference when it ends.
         this.vinylSourceNode = null;
     };
   }
 
   private _stopVinyl(fadeOutDuration = 0) {
       if (this.vinylSourceNode) {
-        // Clear any pending fade-out timer
         if (this.vinylFadeOutTimerId) {
             clearTimeout(this.vinylFadeOutTimerId);
             this.vinylFadeOutTimerId = undefined;
@@ -1251,30 +1278,30 @@ class PromptDj extends LitElement {
 
         if (fadeOutDuration > 0) {
             const nodeToStop = this.vinylSourceNode;
-            // Start ramp from current value
             this.vinylGainNode.gain.setValueAtTime(this.vinylGainNode.gain.value, this.audioContext.currentTime);
             this.vinylGainNode.gain.linearRampToValueAtTime(0.0001, this.audioContext.currentTime + fadeOutDuration);
 
             this.vinylFadeOutTimerId = window.setTimeout(() => {
                 if (nodeToStop) {
-                    nodeToStop.onended = null;
-                    nodeToStop.stop(0);
-                    nodeToStop.disconnect();
+                    try {
+                      nodeToStop.onended = null;
+                      nodeToStop.stop(0);
+                      nodeToStop.disconnect();
+                    } catch (e) {}
                 }
-                // If this was the node that was fading, clear the main reference.
                 if (this.vinylSourceNode === nodeToStop) {
                     this.vinylSourceNode = null;
                 }
                 this.vinylFadeOutTimerId = undefined;
             }, fadeOutDuration * 1000);
         } else {
-            // For immediate stop, reset gain to the configured vinyl volume
-            // so it's ready for the next play.
-            this.vinylGainNode.gain.setValueAtTime(this.vinylVolume, this.audioContext.currentTime);
-
-            this.vinylSourceNode.onended = null;
-            this.vinylSourceNode.stop(0);
-            this.vinylSourceNode.disconnect();
+            const effectiveVolume = (this.isMuted ? 0 : this.masterVolume) * this.vinylVolume;
+            this.vinylGainNode.gain.setValueAtTime(effectiveVolume, this.audioContext.currentTime);
+            try {
+              this.vinylSourceNode.onended = null;
+              this.vinylSourceNode.stop(0);
+              this.vinylSourceNode.disconnect();
+            } catch (e) {}
             this.vinylSourceNode = null;
         }
       }
@@ -1576,6 +1603,12 @@ class PromptDj extends LitElement {
     // Route effects to master volume, then to play/pause mute control
     this.effectsChainOutput.connect(this.masterVolumeNode);
     this.masterVolumeNode.connect(this.outputNode);
+
+    // Realtime audio stream spectrum analyser (for physical silence & stall detection)
+    this.musicAnalyserNode = this.audioContext.createAnalyser();
+    this.musicAnalyserNode.fftSize = 512;
+    this.musicAnalyserNode.smoothingTimeConstant = 0.4;
+    this.effectsChainOutput.connect(this.musicAnalyserNode);
   }
 
   private _setupFxRecorder() {
@@ -1696,6 +1729,9 @@ class PromptDj extends LitElement {
             
             const audioChunk = e.serverContent?.audioChunks?.[0];
             if (audioChunk?.data) {
+              this.lastAudioChunkReceivedTimestamp = Date.now();
+              this.consecutiveSilenceCount = 0;
+              this.isSeamlessRecovering = false;
               djLog('success', 'Received audio chunk from Lyria!', {
                 dataLength: audioChunk.data.length,
                 playbackState: this.playbackState,
@@ -1763,6 +1799,7 @@ class PromptDj extends LitElement {
                        this.playbackState = 'playing';
                        this.stopAutoRestartTimer();
                        this._startBackgroundAudio();
+                       this.isSeamlessRecovering = false;
                        djLog('success', 'Playback state changed to playing!');
                   }
                 }, bufferTime * 1000);
@@ -1784,9 +1821,16 @@ class PromptDj extends LitElement {
                 } else {
                   // Real gap exceeding the safety limit
                   djLog('warn', `Buffer underrun: lag=${lag.toFixed(2)}s > threshold (${softJitterThreshold}s)`);
-                  this.playbackState = 'loading';
-                  this.startAutoRestartTimer();
-                  this.nextStartTime = 0;
+                  if (this.silenceFillerEnabled && !this.isVinylPlaying && !this.vinylSourceNode) {
+                    this._playVinyl(1.5, true);
+                  }
+                  if (this.continuousPlaybackEnabled) {
+                    this.triggerSeamlessStreamRecovery('Обрыв буфера воспроизведения');
+                  } else {
+                    this.playbackState = 'loading';
+                    this.startAutoRestartTimer();
+                    this.nextStartTime = 0;
+                  }
                   return;
                 }
               } else {
@@ -2309,6 +2353,10 @@ class PromptDj extends LitElement {
     }
     this.session?.pause();
     this.playbackState = 'paused';
+    this.isSeamlessRecovering = false;
+    if (this.silenceFillerEnabled && !this.isVinylPlaying && this.vinylSourceNode) {
+      this._stopVinyl(0.5);
+    }
     if (this.audioContext.state === 'running') {
         const FADE_OUT_DURATION = 2.0;
         this.outputNode.gain.cancelScheduledValues(this.audioContext.currentTime);
@@ -2373,6 +2421,10 @@ class PromptDj extends LitElement {
     }
     this.session?.stop();
     this.playbackState = 'stopped';
+    this.isSeamlessRecovering = false;
+    if (this.silenceFillerEnabled && !this.isVinylPlaying && this.vinylSourceNode) {
+      this._stopVinyl(0.5);
+    }
     if (resetGain) {
       if (this.audioContext.state === 'running') {
           this.outputNode.gain.cancelScheduledValues(this.audioContext.currentTime);
@@ -2505,18 +2557,30 @@ class PromptDj extends LitElement {
     }
   }
 
+  private scrollRafId: number | null = null;
   public updateScrollButtonsState = () => {
-    const el = this.renderRoot.querySelector('#prompts-container') as HTMLElement | null;
-    if (!el) return;
-    const { scrollLeft, scrollWidth, clientWidth } = el;
-    this.canScrollLeft = scrollLeft > 10;
-    this.canScrollRight = scrollLeft < scrollWidth - clientWidth - 10;
+    if (this.scrollRafId !== null) return;
+    this.scrollRafId = requestAnimationFrame(() => {
+      this.scrollRafId = null;
+      const el = this.renderRoot?.querySelector('#prompts-container') as HTMLElement | null;
+      if (!el) return;
+      const scrollLeft = el.scrollLeft;
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      const canLeft = scrollLeft > 12;
+      const canRight = maxScroll > 8 && scrollLeft < maxScroll - 12;
+      if (this.canScrollLeft !== canLeft) {
+        this.canScrollLeft = canLeft;
+      }
+      if (this.canScrollRight !== canRight) {
+        this.canScrollRight = canRight;
+      }
+    });
   };
 
   private scrollPrompts(direction: 'left' | 'right') {
-    const el = this.renderRoot.querySelector('#prompts-container') as HTMLElement | null;
+    const el = this.renderRoot?.querySelector('#prompts-container') as HTMLElement | null;
     if (!el) return;
-    const scrollAmount = Math.max(220, Math.floor(el.clientWidth * 0.5));
+    const scrollAmount = Math.max(200, Math.floor(el.clientWidth * 0.45));
     el.scrollBy({
       left: direction === 'left' ? -scrollAmount : scrollAmount,
       behavior: 'smooth',
@@ -2529,7 +2593,7 @@ class PromptDj extends LitElement {
     const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
     if (delta !== 0) {
       e.preventDefault();
-      container.scrollLeft += delta * 1.3;
+      container.scrollLeft += delta;
       this.updateScrollButtonsState();
     }
   };
@@ -2545,7 +2609,7 @@ class PromptDj extends LitElement {
     ) {
       return;
     }
-    const container = this.renderRoot.querySelector('#prompts-container') as HTMLElement | null;
+    const container = this.renderRoot?.querySelector('#prompts-container') as HTMLElement | null;
     if (!container) return;
 
     this.isContainerDragging = true;
@@ -2556,10 +2620,10 @@ class PromptDj extends LitElement {
 
   private handleContainerMouseMove = (e: MouseEvent) => {
     if (!this.isContainerDragging) return;
-    const container = this.renderRoot.querySelector('#prompts-container') as HTMLElement | null;
+    const container = this.renderRoot?.querySelector('#prompts-container') as HTMLElement | null;
     if (!container) return;
     e.preventDefault();
-    const walk = (e.pageX - this.containerDragStartX) * 1.4;
+    const walk = e.pageX - this.containerDragStartX;
     container.scrollLeft = this.containerDragScrollLeft - walk;
     this.updateScrollButtonsState();
   };
@@ -2567,7 +2631,7 @@ class PromptDj extends LitElement {
   private handleContainerMouseUp = () => {
     if (!this.isContainerDragging) return;
     this.isContainerDragging = false;
-    const container = this.renderRoot.querySelector('#prompts-container') as HTMLElement | null;
+    const container = this.renderRoot?.querySelector('#prompts-container') as HTMLElement | null;
     container?.classList.remove('is-grabbing');
   };
 
@@ -2779,6 +2843,11 @@ class PromptDj extends LitElement {
       const vol = this.isMuted ? 0 : this.masterVolume;
       this.masterVolumeNode?.gain?.setTargetAtTime(vol, this.audioContext?.currentTime || 0, 0.01);
     }
+
+    if (this.vinylGainNode) {
+      const vinylVol = (this.isMuted ? 0 : this.masterVolume) * this.vinylVolume;
+      this.vinylGainNode.gain.setTargetAtTime(vinylVol, this.audioContext?.currentTime || 0, 0.01);
+    }
   }
 
   private handleVolumeMuteToggle = () => {
@@ -2789,6 +2858,9 @@ class PromptDj extends LitElement {
       this.previousVolumeBeforeMute = this.masterVolume;
       this.isMuted = true;
       this.masterVolumeNode?.gain?.setTargetAtTime(0, this.audioContext?.currentTime || 0, 0.01);
+      if (this.vinylGainNode) {
+        this.vinylGainNode.gain.setTargetAtTime(0, this.audioContext?.currentTime || 0, 0.01);
+      }
     }
   };
 
@@ -2809,31 +2881,163 @@ class PromptDj extends LitElement {
 
   private startBufferCheck() {
     this.stopBufferCheck(); // Ensure no multiple intervals running
-    if (!this.stabilizerEnabled) return;
 
     this.bufferCheckInterval = window.setInterval(() => {
-        if (this.playbackState !== 'playing' || this.nextStartTime === 0) {
+      this.checkAudioSilenceAndBuffer();
+    }, 200);
+  }
+
+  private checkAudioSilenceAndBuffer() {
+    if (this.playbackState !== 'playing' || this.isSeamlessRecovering || this.isReconnecting) {
+      return;
+    }
+
+    const now = Date.now();
+    const currentTime = this.audioContext.currentTime;
+    const bufferRemaining = this.nextStartTime > 0 ? this.nextStartTime - currentTime : 0;
+    const timeSinceLastChunk = this.lastAudioChunkReceivedTimestamp > 0 
+      ? (now - this.lastAudioChunkReceivedTimestamp) / 1000 
+      : 0;
+
+    // 1. Spectrum Analyser Real Signal Check (Анализатор спектра и амплитуды RMS)
+    let rms = 0;
+    let maxFrequency = 0;
+    if (this.musicAnalyserNode) {
+      this.musicAnalyserNode.getFloatTimeDomainData(this.musicTimeDomainData);
+      let sumSquares = 0;
+      for (let i = 0; i < this.musicTimeDomainData.length; i++) {
+        const val = this.musicTimeDomainData[i];
+        sumSquares += val * val;
+      }
+      rms = Math.sqrt(sumSquares / this.musicTimeDomainData.length);
+
+      this.musicAnalyserNode.getByteFrequencyData(this.musicFrequencyData);
+      for (let i = 0; i < this.musicFrequencyData.length; i++) {
+        if (this.musicFrequencyData[i] > maxFrequency) {
+          maxFrequency = this.musicFrequencyData[i];
+        }
+      }
+    }
+
+    const isSignalSilent = rms < 0.003 && maxFrequency < 8; // Physical audio silence detected by analyser!
+    
+    // Low buffer threshold for early crossfade
+    const FADE_THRESHOLD_SECONDS = this.ecoMode ? 2.5 : 1.5;
+    const FADE_DURATION_SECONDS = 2.5;
+
+    // If buffer is running low, start graceful crossfade into vinyl crackle BEFORE it drops out
+    if (this.stabilizerEnabled && bufferRemaining > 0 && bufferRemaining < FADE_THRESHOLD_SECONDS && !this.isStabilizerFadingOut) {
+      this.isStabilizerFadingOut = true;
+      this.stabilizerFadeNode.gain.cancelScheduledValues(this.audioContext.currentTime);
+      this.stabilizerFadeNode.gain.setValueAtTime(this.stabilizerFadeNode.gain.value, this.audioContext.currentTime);
+      this.stabilizerFadeNode.gain.linearRampToValueAtTime(0.0001, this.audioContext.currentTime + FADE_DURATION_SECONDS);
+
+      if (this.silenceFillerEnabled && !this.isVinylPlaying && !this.vinylSourceNode) {
+        this._playVinyl(FADE_DURATION_SECONDS, true);
+      }
+    }
+
+    // Check for actual stalled playback / silence:
+    // Conditions for silence detection:
+    // A) Audio buffer is fully drained (bufferRemaining <= 0.15s) while timeSinceLastChunk > 2.0s
+    // B) AnalyserNode detects physical silence (RMS < 0.003) for consecutive cycles while timeSinceLastChunk > 3.0s
+    // C) No audio chunks received for > 5.0 seconds from Gemini Lyria WebSocket
+    const bufferExhausted = this.nextStartTime > 0 && bufferRemaining <= 0.15;
+    const serverStalled = this.lastAudioChunkReceivedTimestamp > 0 && timeSinceLastChunk > (this.ecoMode ? 5.5 : 4.0);
+
+    if ((bufferExhausted || serverStalled) && isSignalSilent) {
+      this.consecutiveSilenceCount++;
+    } else if (!isSignalSilent && bufferRemaining > 0.5) {
+      this.consecutiveSilenceCount = 0;
+    }
+
+    // If silence is confirmed for >= 3 cycles (approx 600ms):
+    if (this.consecutiveSilenceCount >= 3) {
+      djLog('warn', 'Silence detected by Spectrum Analyser & Buffer Monitor!', {
+        rms: rms.toFixed(5),
+        maxFrequency,
+        bufferRemaining: bufferRemaining.toFixed(2),
+        timeSinceLastChunk: timeSinceLastChunk.toFixed(1),
+        continuousPlayback: this.continuousPlaybackEnabled,
+      });
+
+      this.consecutiveSilenceCount = 0;
+
+      // 1. Immediately ensure vinyl crackle is smoothly playing as the bridge
+      if (this.silenceFillerEnabled && !this.isVinylPlaying && !this.vinylSourceNode) {
+        this._playVinyl(1.5, true);
+      }
+
+      // 2. If continuous playback is enabled, trigger seamless reconnection!
+      if (this.continuousPlaybackEnabled) {
+        this.triggerSeamlessStreamRecovery('Тишина в аудиопотоке (детектор спектра)');
+      } else {
+        // If continuous playback disabled, gracefully set loading and auto-restart timer
+        this.playbackState = 'loading';
+        this.startAutoRestartTimer();
+        this.nextStartTime = 0;
+      }
+    }
+  }
+
+  private async triggerSeamlessStreamRecovery(reason: string) {
+    if (this.isSeamlessRecovering || this.isReconnecting || this.isCheckingInternet) {
+      return;
+    }
+
+    this.isSeamlessRecovering = true;
+    djLog('warn', `Initiating seamless stream recovery: ${reason}`);
+
+    // Ensure atmospheric vinyl crackle bridge is playing
+    if (this.silenceFillerEnabled && !this.isVinylPlaying && !this.vinylSourceNode) {
+      this._playVinyl(1.5, true);
+    }
+
+    this.toastMessage.show('Атмосферный винил: плавное переподключение потока...', 4000);
+
+    const isOnline = typeof navigator !== 'undefined' && 'onLine' in navigator ? navigator.onLine : true;
+    if (!isOnline) {
+      this.startInternetCheckLoop();
+      return;
+    }
+
+    try {
+      try {
+        this.session?.close();
+      } catch (err) {}
+
+      this.nextStartTime = 0;
+      this.isStabilizerFadingOut = false;
+
+      await this.connectToSession();
+
+      // Wait for connection to be ready
+      await new Promise<void>((resolve, reject) => {
+        const timeout = 8000;
+        const interval = 100;
+        let elapsed = 0;
+        const intervalId = setInterval(() => {
+          if (!this.connectionError) {
+            clearInterval(intervalId);
+            resolve();
             return;
-        }
+          }
+          elapsed += interval;
+          if (elapsed >= timeout) {
+            clearInterval(intervalId);
+            reject(new Error("Reconnect confirmation timed out."));
+          }
+        }, interval);
+      });
 
-        const FADE_THRESHOLD_SECONDS = this.ecoMode ? 2.5 : 1.5;
-        const FADE_DURATION_SECONDS = 3.0;
-        const bufferRemaining = this.nextStartTime - this.audioContext.currentTime;
-
-        if (bufferRemaining < FADE_THRESHOLD_SECONDS && !this.isStabilizerFadingOut) {
-            this.isStabilizerFadingOut = true;
-            // Buffer is running low, start fading out. Ramp to a very small value instead of 0
-            // to avoid issues if the gain is ever used in a logarithmic context.
-            this.stabilizerFadeNode.gain.cancelScheduledValues(this.audioContext.currentTime);
-            this.stabilizerFadeNode.gain.setValueAtTime(this.stabilizerFadeNode.gain.value, this.audioContext.currentTime);
-            this.stabilizerFadeNode.gain.linearRampToValueAtTime(0.0001, this.audioContext.currentTime + FADE_DURATION_SECONDS);
-
-            // If silence filler is enabled and vinyl is not being played manually, start it.
-            if (this.silenceFillerEnabled && !this.isVinylPlaying && !this.vinylSourceNode) {
-              this._playVinyl(3.0);
-            }
-        }
-    }, 250);
+      await this.setSessionPrompts();
+      this.loadAudio();
+      djLog('success', 'Seamless recovery complete: waiting for new chunks.');
+    } catch (e) {
+      djLog('error', 'Seamless recovery encountered error, falling back to InternetCheckLoop:', e);
+      this.isSeamlessRecovering = false;
+      this.startInternetCheckLoop();
+    }
   }
 
   private stopBufferCheck() {
@@ -2855,6 +3059,7 @@ class PromptDj extends LitElement {
     this.reconnectionAttempt = 0;
     this.isReconnecting = false;
     this.isCheckingInternet = false;
+    this.isSeamlessRecovering = false;
   }
 
   private handleContinuousPlaybackToggle(e: Event) {
@@ -3461,8 +3666,8 @@ class PromptDj extends LitElement {
                   <span class="slider"></span>
               </label>
           </div>
-          <div class="stabilizer-container" title="Автоматически переподключаться при обрыве связи">
-              <label for="continuous-playback-toggle">Непрерывно</label>
+          <div class="stabilizer-container ${this.continuousPlaybackEnabled ? 'continuous-active' : ''}" title="Непрерывное воспроизведение: мониторинг спектроанализатора и буфера, плавный переход в атмосферный винил при обрыве и бесшовное автопереподключение">
+              <label for="continuous-playback-toggle">♾️ Непрерывно</label>
               <label class="switch">
                   <input type="checkbox" id="continuous-playback-toggle"
                       .checked=${this.continuousPlaybackEnabled}

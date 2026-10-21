@@ -42,6 +42,7 @@ import './components/volume-button'; // Uniform volume button
 import './components/mic-sync-modal'; // New for microphone sync modal
 import './components/preset-manager-modal'; // New
 import './components/confirmation-modal'; // New
+import './components/sleep-timer-modal'; // Sleep timer modal
 
 // Component Type Imports for querySelectors and events (adjust paths if they export types differently)
 import type { PlayPauseButton } from './components/play-pause-button';
@@ -52,6 +53,7 @@ import type { RecordFxButton } from './components/record-fx-button'; // New
 import type { PromptController } from './components/prompt-controller';
 import type { PresetManagerModal } from './components/preset-manager-modal'; // New
 import type { ConfirmationModal } from './components/confirmation-modal'; // New
+import type { SleepTimerModal } from './components/sleep-timer-modal';
 
 const ENABLE_LOGGING = false;
 
@@ -567,6 +569,43 @@ class PromptDj extends LitElement {
     .stabilizer-container.continuous-active input:checked + .slider {
       background-color: #9333ea;
     }
+    .sleep-timer-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.25), rgba(56, 189, 248, 0.15));
+      border: 1px solid rgba(168, 85, 247, 0.5);
+      border-radius: 14px;
+      padding: 3px 10px;
+      margin-left: 1.5vmin;
+      color: #e9d5ff;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+      animation: sleepGlow 2.5s infinite alternate ease-in-out;
+      transition: all 0.2s ease;
+      font-variant-numeric: tabular-nums;
+    }
+    .sleep-timer-badge:hover {
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.45), rgba(56, 189, 248, 0.3));
+      border-color: #c084fc;
+      transform: scale(1.04);
+      box-shadow: 0 0 14px rgba(168, 85, 247, 0.5);
+    }
+    .sleep-timer-badge .sleep-moon {
+      font-size: 14px;
+    }
+    @keyframes sleepGlow {
+      0% {
+        box-shadow: 0 0 4px rgba(168, 85, 247, 0.2);
+        border-color: rgba(168, 85, 247, 0.4);
+      }
+      100% {
+        box-shadow: 0 0 12px rgba(168, 85, 247, 0.6);
+        border-color: rgba(192, 132, 252, 0.8);
+      }
+    }
   `;
 
   @property({
@@ -676,6 +715,16 @@ class PromptDj extends LitElement {
   private lastAudioChunkReceivedTimestamp = 0;
   private consecutiveSilenceCount = 0;
   @state() private isSeamlessRecovering = false;
+
+  // Sleep Timer (Таймер автоотключения перед сном)
+  @state() private isSleepTimerModalOpen = false;
+  @state() private sleepTimerRemainingSeconds: number | null = null;
+  @state() private sleepTimerInitialMinutes = 30;
+  @state() private sleepTimerFadeEnabled = true;
+  private sleepTimerIntervalId?: number;
+  private sleepTimerOriginalVolume = 1;
+  private isSleepTimerFading = false;
+
   // Background Audio Anchor & Screen WakeLock (for lockscreen / screen-off playback)
   private silentAudioElement: HTMLAudioElement | null = null;
   private wakeLockSentinel: any = null;
@@ -2422,6 +2471,9 @@ class PromptDj extends LitElement {
     this.session?.stop();
     this.playbackState = 'stopped';
     this.isSeamlessRecovering = false;
+    if (this.sleepTimerIntervalId) {
+      this.cancelSleepTimer(false);
+    }
     if (this.silenceFillerEnabled && !this.isVinylPlaying && this.vinylSourceNode) {
       this._stopVinyl(0.5);
     }
@@ -3063,9 +3115,125 @@ class PromptDj extends LitElement {
   }
 
   private handleContinuousPlaybackToggle(e: Event) {
-    this.continuousPlaybackEnabled = (e.target as HTMLInputElement).checked;
-    if (!this.continuousPlaybackEnabled) {
+    const isChecked = (e.target as HTMLInputElement).checked;
+    if (!isChecked) {
+      // User is switching OFF continuous mode:
+      // Open sleep timer popup so user can choose sleep duration before turning off!
+      this.continuousPlaybackEnabled = false;
       this.stopReconnectionAttempts();
+      this.isSleepTimerModalOpen = true;
+    } else {
+      // User is turning continuous mode back ON:
+      this.continuousPlaybackEnabled = true;
+      this.cancelSleepTimer(false);
+      this.toastMessage?.show('♾️ Непрерывный режим включен (таймер сна отключен)');
+    }
+  }
+
+  private startSleepTimer(minutes: number, fadeOut: boolean = true) {
+    this.cancelSleepTimer(false);
+    this.sleepTimerInitialMinutes = minutes;
+    this.sleepTimerRemainingSeconds = minutes * 60;
+    this.sleepTimerFadeEnabled = fadeOut;
+    this.isSleepTimerFading = false;
+    this.sleepTimerOriginalVolume = this.masterVolume;
+
+    this.sleepTimerIntervalId = window.setInterval(() => {
+      if (this.sleepTimerRemainingSeconds !== null && this.sleepTimerRemainingSeconds > 0) {
+        this.sleepTimerRemainingSeconds--;
+
+        // Gentle fade-out in the last 45 seconds
+        if (this.sleepTimerFadeEnabled && this.sleepTimerRemainingSeconds <= 45 && !this.isSleepTimerFading) {
+          this.isSleepTimerFading = true;
+          const fadeDuration = Math.max(5, this.sleepTimerRemainingSeconds);
+          djLog('info', `Sleep timer: starting gentle fade-out (${fadeDuration}s)`);
+          if (this.masterVolumeNode && this.audioContext.state === 'running') {
+            this.masterVolumeNode.gain.cancelScheduledValues(this.audioContext.currentTime);
+            this.masterVolumeNode.gain.setValueAtTime(this.masterVolumeNode.gain.value, this.audioContext.currentTime);
+            this.masterVolumeNode.gain.linearRampToValueAtTime(0.0001, this.audioContext.currentTime + fadeDuration);
+          }
+        }
+
+        if (this.sleepTimerRemainingSeconds <= 0) {
+          this.handleSleepTimerExpired();
+        }
+      }
+    }, 1000);
+  }
+
+  private handleSleepTimerExpired() {
+    this.cancelSleepTimer(false);
+    djLog('info', 'Sleep timer expired: stopping playback.');
+    this.stopAudio(true);
+    // Restore master volume level for next session
+    if (this.masterVolumeNode && this.audioContext.state === 'running') {
+      this.masterVolumeNode.gain.setValueAtTime(this.sleepTimerOriginalVolume, this.audioContext.currentTime);
+    }
+    this.toastMessage?.show('🌙 Таймер сна завершен. Музыка остановлена. Спокойной ночи! 😴', 6000);
+  }
+
+  private cancelSleepTimer(showToast = true) {
+    if (this.sleepTimerIntervalId) {
+      clearInterval(this.sleepTimerIntervalId);
+      this.sleepTimerIntervalId = undefined;
+    }
+    if (this.isSleepTimerFading && this.masterVolumeNode && this.audioContext.state === 'running') {
+      this.masterVolumeNode.gain.cancelScheduledValues(this.audioContext.currentTime);
+      this.masterVolumeNode.gain.setValueAtTime(this.sleepTimerOriginalVolume, this.audioContext.currentTime);
+    }
+    this.isSleepTimerFading = false;
+    this.sleepTimerRemainingSeconds = null;
+    if (showToast) {
+      this.toastMessage?.show('Таймер сна отменен');
+    }
+  }
+
+  private extendSleepTimer(additionalMinutes: number) {
+    if (this.sleepTimerRemainingSeconds !== null) {
+      this.sleepTimerRemainingSeconds += additionalMinutes * 60;
+      if (this.isSleepTimerFading && this.masterVolumeNode && this.audioContext.state === 'running') {
+        this.masterVolumeNode.gain.cancelScheduledValues(this.audioContext.currentTime);
+        this.masterVolumeNode.gain.setValueAtTime(this.sleepTimerOriginalVolume, this.audioContext.currentTime);
+        this.isSleepTimerFading = false;
+      }
+      this.toastMessage?.show(`Таймер сна продлен на +${additionalMinutes} мин`);
+    }
+  }
+
+  private formatSleepTimer(seconds: number): string {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  }
+
+  private handleSleepTimerStarted(e: CustomEvent<{ minutes: number; fadeOut: boolean }>) {
+    const { minutes, fadeOut } = e.detail;
+    this.continuousPlaybackEnabled = false;
+    this.startSleepTimer(minutes, fadeOut);
+    this.isSleepTimerModalOpen = false;
+    this.toastMessage?.show(`🌙 Таймер сна установлен на ${minutes} мин. Приятного отдыха!`, 4000);
+  }
+
+  private handleSleepTimerDisableNoTimer() {
+    this.continuousPlaybackEnabled = false;
+    this.cancelSleepTimer(false);
+    this.isSleepTimerModalOpen = false;
+    this.toastMessage?.show('Непрерывный режим выключен (без таймера)');
+  }
+
+  private handleSleepTimerStopNow() {
+    this.continuousPlaybackEnabled = false;
+    this.cancelSleepTimer(false);
+    this.stopAudio(true);
+    this.isSleepTimerModalOpen = false;
+    this.toastMessage?.show('Воспроизведение остановлено');
+  }
+
+  private handleSleepTimerClosed() {
+    this.isSleepTimerModalOpen = false;
+    // If no sleep timer is running, revert continuousPlaybackEnabled to true
+    if (this.sleepTimerRemainingSeconds === null) {
+      this.continuousPlaybackEnabled = true;
     }
   }
   
@@ -3675,6 +3843,14 @@ class PromptDj extends LitElement {
                   <span class="slider"></span>
               </label>
           </div>
+          ${this.sleepTimerRemainingSeconds !== null ? html`
+            <div class="sleep-timer-badge"
+                 @click=${() => this.isSleepTimerModalOpen = true}
+                 title="Таймер сна активен. Нажмите для настройки или отмены">
+              <span class="sleep-moon">🌙</span>
+              <span class="sleep-time">${this.formatSleepTimer(this.sleepTimerRemainingSeconds)}</span>
+            </div>
+          ` : ''}
         </div>
       </div>
       <toast-message></toast-message>
@@ -3730,6 +3906,17 @@ class PromptDj extends LitElement {
         @confirmed=${this._confirmDeletePreset}
         @cancelled=${this._closeConfirmDeleteModal}
       ></confirmation-modal>
+      <sleep-timer-modal
+        .active=${this.isSleepTimerModalOpen}
+        .remainingSeconds=${this.sleepTimerRemainingSeconds}
+        .initialMinutes=${this.sleepTimerInitialMinutes}
+        @timer-started=${this.handleSleepTimerStarted}
+        @timer-cancelled=${() => this.cancelSleepTimer(true)}
+        @timer-extended=${(e: CustomEvent<{ additionalMinutes: number }>) => this.extendSleepTimer(e.detail.additionalMinutes)}
+        @disable-no-timer=${this.handleSleepTimerDisableNoTimer}
+        @stop-now=${this.handleSleepTimerStopNow}
+        @closed=${this.handleSleepTimerClosed}
+      ></sleep-timer-modal>
       `;
   }
 
@@ -3874,5 +4061,6 @@ declare global {
     'settings-modal': import('./components/settings-modal').SettingsModal; // New
     'preset-manager-modal': import('./components/preset-manager-modal').PresetManagerModal; // New
     'confirmation-modal': import('./components/confirmation-modal').ConfirmationModal; // New
+    'sleep-timer-modal': import('./components/sleep-timer-modal').SleepTimerModal; // Sleep Timer Modal
   }
 }

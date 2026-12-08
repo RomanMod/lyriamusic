@@ -10,15 +10,24 @@ import {customElement, property, query, state} from 'lit/decorators.js';
 import {classMap} from 'lit-html/directives/class-map.js';
 import {styleMap} from 'lit-html/directives/style-map.js';
 
-import {
-  GoogleGenAI,
-  type LiveMusicServerMessage,
-  type LiveMusicSession,
-  type LiveMusicGenerationConfig,
-} from '@google/genai';
-
 import { PROMPT_TEXT_PRESETS, COLORS } from './core/constants';
-import { AppLiveMusicGenerationConfig, Prompt, PlaybackState, BiquadFilterType, Preset, Scale, EQ_BAND_FREQUENCIES } from './core/types';
+import {
+  AppLiveMusicGenerationConfig,
+  Prompt,
+  PlaybackState,
+  BiquadFilterType,
+  Preset,
+  Scale,
+  EQ_BAND_FREQUENCIES,
+  type LiveMusicServerMessage,
+  type LiveMusicGenerationConfig,
+} from './core/types';
+import {
+  connectLiveMusicSession,
+  type ClientLiveMusicSession,
+  type LiveMusicCloseEvent,
+  type LiveMusicErrorEvent,
+} from './core/live-music-client';
 import { throttle, getUnusedRandomColor, checkInternetConnection } from './utils';
 import { decode, decodeAudioData, pcmToWav, downloadBlob } from './utils';
 
@@ -31,6 +40,7 @@ import './components/play-pause-button';
 import './components/record-button';
 import './components/record-fx-button'; // New for FX recording
 import './components/mic-sync-button'; // New for microphone rhythm & pitch sync
+import './components/breath-button'; // Breathing meditation rhythm button
 import './components/reset-button';
 import './components/add-prompt-button';
 import './components/add-random-prompt-button'; // New
@@ -40,9 +50,27 @@ import './components/settings-button'; // New
 import './components/settings-modal'; // New
 import './components/volume-button'; // Uniform volume button
 import './components/mic-sync-modal'; // New for microphone sync modal
+import './components/breath-modal'; // Breathing meditation rhythm & audio guide modal
 import './components/preset-manager-modal'; // New
 import './components/confirmation-modal'; // New
 import './components/sleep-timer-modal'; // Sleep timer modal
+
+import {
+  BreathEngine,
+  loadCustomBreathPresets,
+  loadStoredBreathConfig,
+  saveCustomBreathPresets,
+  saveStoredBreathConfig,
+  type BreathConfig,
+  type BreathPhase,
+  type BreathPreset,
+  type BreathStateSnapshot,
+} from './core/breath-engine';
+import {
+  analyzeAudioRhythm,
+  computeAlignedBreathBpm,
+} from './core/breath-audio-analyzer';
+import type { AudioGuideUiState } from './components/breath-modal';
 
 // Component Type Imports for querySelectors and events (adjust paths if they export types differently)
 import type { PlayPauseButton } from './components/play-pause-button';
@@ -71,32 +99,7 @@ export function djLog(level: 'info' | 'warn' | 'error' | 'success', msg: string,
   else console.log(prefix, msg, data !== undefined ? data : '');
 }
 
-function pickRealKey(...keys: any[]): string {
-  for (const k of keys) {
-    if (typeof k === 'string' && k && k !== 'MY_GEMINI_API_KEY' && k.startsWith('AIzaSy')) {
-      return k;
-    }
-  }
-  for (const k of keys) {
-    if (typeof k === 'string' && k && k !== 'MY_GEMINI_API_KEY' && k.trim() !== '') {
-      return k;
-    }
-  }
-  return '';
-}
-
-const API_KEY: string = pickRealKey(
-  typeof process !== 'undefined' ? process.env?.API_KEY : '',
-  typeof window !== 'undefined' ? (window as any).process?.env?.API_KEY : '',
-  (import.meta as any).env?.VITE_GEMINI_API_KEY,
-  (import.meta as any).env?.GEMINI_API_KEY,
-);
-
-const ai = new GoogleGenAI({
-  apiKey: API_KEY,
-  apiVersion: 'v1alpha',
-});
-let model = 'lyria-realtime-exp';
+const model = 'lyria-realtime-exp';
 
 // GA4 Integration
 const GA_MEASUREMENT_ID: string =
@@ -303,6 +306,7 @@ class PromptDj extends LitElement {
     record-button,
     record-fx-button,
     mic-sync-button,
+    breath-button,
     volume-button,
     info-button,
     settings-button, /* New */
@@ -606,6 +610,36 @@ class PromptDj extends LitElement {
         border-color: rgba(192, 132, 252, 0.8);
       }
     }
+    .breath-live-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(17, 19, 25, 0.78);
+      border: 1px solid rgba(45, 212, 191, 0.45);
+      border-radius: 10px;
+      padding: 5px 11px;
+      color: #ccfbf1;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .breath-live-btn:hover {
+      background: rgba(45, 212, 191, 0.18);
+      border-color: #2dd4bf;
+    }
+    .breath-live-btn.phase-exhale {
+      border-color: rgba(129, 140, 248, 0.55);
+      color: #e0e7ff;
+    }
+    .breath-live-btn.phase-holdIn,
+    .breath-live-btn.phase-holdOut {
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fef3c7;
+    }
   `;
 
   @property({
@@ -614,7 +648,7 @@ class PromptDj extends LitElement {
   })
   private prompts: Map<string, Prompt>;
   private nextPromptId: number; // Monotonically increasing ID for new prompts
-  private session!: LiveMusicSession; // Assume it will be initialized in firstUpdated
+  private session!: ClientLiveMusicSession; // Assume it will be initialized in firstUpdated
   private readonly sampleRate = 48000;
   private audioContext = new (window.AudioContext || (window as any).webkitAudioContext)(
     {sampleRate: this.sampleRate},
@@ -724,6 +758,72 @@ class PromptDj extends LitElement {
   private sleepTimerIntervalId?: number;
   private sleepTimerOriginalVolume = 1;
   private isSleepTimerFading = false;
+
+  // Breathing Meditation Rhythm & Custom Audio Rhythm Guide
+  @state() private isBreathModalOpen = false;
+  @state() private breathConfig: BreathConfig = loadStoredBreathConfig();
+  @state() private customBreathPresets: BreathPreset[] = loadCustomBreathPresets();
+  @state() private breathSnapshot: BreathStateSnapshot = {
+    running: false,
+    phase: 'inhale',
+    phaseLabel: 'Вдох',
+    phaseElapsed: 0,
+    phaseDuration: 5,
+    phaseRemaining: 5,
+    phaseProgress: 0,
+    level: 0.25,
+    cycleCount: 0,
+    sessionSeconds: 0,
+    rampProgress: 0,
+    effectiveInhale: 5,
+    effectiveHoldIn: 0,
+    effectiveExhale: 5,
+    effectiveHoldOut: 0,
+  };
+  private breathFilterNode!: BiquadFilterNode;
+  private breathGainNode!: GainNode;
+  private breathEngine?: BreathEngine;
+  private lastBreathUiRenderMs = 0;
+  private lastBreathUiPhase: BreathPhase = 'inhale';
+
+  @state() private audioGuideState: AudioGuideUiState = {
+    fileName: null,
+    isDecoding: false,
+    error: null,
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    volume: 0.75,
+    playbackRate: 1.0,
+    loop: true,
+    syncWithMusic: true,
+    followMode: 'wave',
+    analysis: null,
+    isRecording: false,
+    recordingSeconds: 0,
+    recordingLevel: 0,
+    canDownloadRecording: false,
+  };
+  private audioGuideBuffer: AudioBuffer | null = null;
+  private audioGuideSource: AudioBufferSourceNode | null = null;
+  private audioGuideGainNode!: GainNode;
+  private audioGuideAnalyser!: AnalyserNode;
+  private audioGuideTimeData = new Float32Array(512);
+  private audioGuideOffsetSec = 0;
+  private audioGuideStartedCtxTime = 0;
+  private audioGuideIntervalId?: number;
+  private audioGuideSmoothedEnv = 0;
+
+  // In-app dictaphone recorder state
+  private dictaphoneStream: MediaStream | null = null;
+  private dictaphoneRecorder: MediaRecorder | null = null;
+  private dictaphoneChunks: Blob[] = [];
+  private dictaphoneMicSource: MediaStreamAudioSourceNode | null = null;
+  private dictaphoneAnalyser: AnalyserNode | null = null;
+  private dictaphoneMeterData = new Float32Array(256);
+  private dictaphoneMeterIntervalId?: number;
+  private dictaphoneStartedAtMs = 0;
+  private dictaphoneCancelFlag = false;
 
   // Background Audio Anchor & Screen WakeLock (for lockscreen / screen-off playback)
   private silentAudioElement: HTMLAudioElement | null = null;
@@ -883,6 +983,7 @@ class PromptDj extends LitElement {
     }
     this._setupAudioEffects();
     this._setupFxRecorder(); // New: setup for FX recording
+    this._setupBreathEngine();
     this.outputNode.connect(this.audioContext.destination);
 
     // AudioContext interruption and auto-resume protection for screen-off/lockscreen
@@ -961,6 +1062,9 @@ class PromptDj extends LitElement {
     this.stopReconnectionAttempts(); // Clean up timers on component removal
     this.stopAutoVolumeModulation(false); // Clean up auto-volume timers
     clearTimeout(this.vinylFadeOutTimerId);
+    this._cleanupDictaphone();
+    this._stopAudioGuidePlayback(true);
+    this.breathEngine?.destroy();
     this._stopBackgroundAudio();
 
     // Clean up swipe prevention listeners
@@ -1649,8 +1753,27 @@ class PromptDj extends LitElement {
     this.tremoloOutputGain.connect(this.stereoPhaseShiftInputGain);
     this.stereoPhaseShiftOutputGain.connect(this.effectsChainOutput);
 
-    // Route effects to master volume, then to play/pause mute control
-    this.effectsChainOutput.connect(this.masterVolumeNode);
+    // Breathing rhythm modulation nodes (after analyser so silence detector stays accurate)
+    this.breathFilterNode = this.audioContext.createBiquadFilter();
+    this.breathFilterNode.type = 'lowpass';
+    this.breathFilterNode.frequency.value = 20000;
+    this.breathFilterNode.Q.value = 0.65;
+
+    this.breathGainNode = this.audioContext.createGain();
+    this.breathGainNode.gain.value = 1.0;
+
+    // Uploaded audio guide layer nodes (plays directly to speakers with live RMS analyser)
+    this.audioGuideGainNode = this.audioContext.createGain();
+    this.audioGuideGainNode.gain.value = this.audioGuideState.volume;
+    this.audioGuideAnalyser = this.audioContext.createAnalyser();
+    this.audioGuideAnalyser.fftSize = 512;
+    this.audioGuideAnalyser.smoothingTimeConstant = 0.65;
+    this.audioGuideGainNode.connect(this.audioContext.destination);
+
+    // Route effects -> breathing filter/gain -> master volume -> play/pause mute control
+    this.effectsChainOutput.connect(this.breathFilterNode);
+    this.breathFilterNode.connect(this.breathGainNode);
+    this.breathGainNode.connect(this.masterVolumeNode);
     this.masterVolumeNode.connect(this.outputNode);
 
     // Realtime audio stream spectrum analyser (for physical silence & stall detection)
@@ -1746,21 +1869,13 @@ class PromptDj extends LitElement {
 
 
   private async connectToSession() {
-    djLog('info', 'Connecting to Gemini Live Music...', {
+    djLog('info', 'Connecting to Gemini Live Music via server proxy...', {
       model,
-      keyLength: API_KEY ? API_KEY.length : 0,
-      keyPrefix: API_KEY ? API_KEY.slice(0, 8) + '...' : 'none',
       audioContextState: this.audioContext.state,
     });
-    if (!API_KEY) {
-      djLog('error', 'API_KEY is empty! Cannot connect to Live Music.');
-      throw new Error('API-ключ отсутствует в конфигурации');
-    }
 
     try {
-      this.session = await ai.live.music.connect({
-        model: model,
-        callbacks: {
+      this.session = await connectLiveMusicSession({
           onmessage: async (e: LiveMusicServerMessage) => {
             if (e.setupComplete) {
               djLog('success', 'Server message: setupComplete received!');
@@ -1769,11 +1884,15 @@ class PromptDj extends LitElement {
             }
             if (e.filteredPrompt) {
               djLog('warn', 'Prompt filtered by safety filter:', e.filteredPrompt);
-              this.filteredPrompts = new Set([
-                ...this.filteredPrompts,
-                e.filteredPrompt.text,
-              ]);
-              this.toastMessage.show(e.filteredPrompt.filteredReason);
+              if (e.filteredPrompt.text) {
+                this.filteredPrompts = new Set([
+                  ...this.filteredPrompts,
+                  e.filteredPrompt.text,
+                ]);
+              }
+              if (e.filteredPrompt.filteredReason) {
+                this.toastMessage.show(e.filteredPrompt.filteredReason);
+              }
             }
             
             const audioChunk = e.serverContent?.audioChunks?.[0];
@@ -1888,18 +2007,18 @@ class PromptDj extends LitElement {
               }
             }
           },
-          onerror: (e: any) => {
+          onerror: (e: LiveMusicErrorEvent) => {
             if (this.isReconnecting) return;
             const errSummary = {
               type: e?.type,
-              message: e?.message || e?.error?.message || 'WebSocket error event',
+              message: e?.message || 'WebSocket error event',
             };
             djLog('error', 'WebSocket onerror triggered!', errSummary);
             if (this.playbackState === 'playing' || this.playbackState === 'loading') {
               this.handleConnectionError('Ошибка сокета: ' + errSummary.message);
             }
           },
-          onclose: (e: CloseEvent) => {
+          onclose: (e: LiveMusicCloseEvent) => {
             if (this.isReconnecting) return;
             djLog('warn', `WebSocket onclose: code=${e.code}, reason="${e.reason}", wasClean=${e.wasClean}`);
             if (this.playbackState === 'playing' || this.playbackState === 'loading') {
@@ -1907,10 +2026,9 @@ class PromptDj extends LitElement {
               this.handleConnectionError(closeMsg);
             }
           },
-        },
       });
 
-      djLog('success', 'WebSocket connected to Gemini Lyria');
+      djLog('success', 'WebSocket connected to server Live Music proxy');
 
       if (this.settingsController) {
           const initialSettings = this.settingsController.getAppConfig() as AppLiveMusicGenerationConfig;
@@ -1921,7 +2039,7 @@ class PromptDj extends LitElement {
           this._applyAudioSettings(initialSettings);
       }
     } catch (connectErr: any) {
-      djLog('error', 'ai.live.music.connect() threw an error:', connectErr?.message || connectErr);
+      djLog('error', 'connectLiveMusicSession() threw an error:', connectErr?.message || connectErr);
       throw connectErr;
     }
   }
@@ -2403,6 +2521,9 @@ class PromptDj extends LitElement {
     this.session?.pause();
     this.playbackState = 'paused';
     this.isSeamlessRecovering = false;
+    if (this.audioGuideState.syncWithMusic && this.audioGuideState.isPlaying) {
+      this._pauseAudioGuidePlayback();
+    }
     if (this.silenceFillerEnabled && !this.isVinylPlaying && this.vinylSourceNode) {
       this._stopVinyl(0.5);
     }
@@ -2453,6 +2574,9 @@ class PromptDj extends LitElement {
     } catch (err: any) {
       djLog('error', 'session.play() failed:', err?.message || err);
     }
+    if (this.audioGuideState.syncWithMusic && this.audioGuideBuffer && !this.audioGuideState.isPlaying) {
+      this._startAudioGuidePlayback();
+    }
     this.playbackState = 'loading';
     this.startBufferCheck();
     this.startAutoRestartTimer();
@@ -2473,6 +2597,9 @@ class PromptDj extends LitElement {
     this.isSeamlessRecovering = false;
     if (this.sleepTimerIntervalId) {
       this.cancelSleepTimer(false);
+    }
+    if (this.audioGuideState.syncWithMusic && this.audioGuideState.isPlaying) {
+      this._stopAudioGuidePlayback(false);
     }
     if (this.silenceFillerEnabled && !this.isVinylPlaying && this.vinylSourceNode) {
       this._stopVinyl(0.5);
@@ -3668,6 +3795,685 @@ class PromptDj extends LitElement {
     }
   }
 
+  // ===== Breathing Meditation Rhythm & Custom Audio Guide =====
+
+  private _setupBreathEngine() {
+    this.breathEngine = new BreathEngine(
+      this.audioContext,
+      this.breathGainNode,
+      this.breathFilterNode,
+      this.audioContext.destination,
+      this.breathConfig,
+      {
+        onSnapshot: (snap) => {
+          const nowMs = performance.now();
+          const phaseChanged = snap.phase !== this.lastBreathUiPhase;
+          const minInterval = this.isBreathModalOpen ? 45 : 220;
+          if (!snap.running || phaseChanged || nowMs - this.lastBreathUiRenderMs >= minInterval) {
+            this.lastBreathUiRenderMs = nowMs;
+            this.lastBreathUiPhase = snap.phase;
+            this.breathSnapshot = snap;
+          }
+        },
+        onPhaseChange: (phase, duration) => {
+          this._handleBreathPhaseChange(phase, duration);
+        },
+      },
+    );
+    this.breathSnapshot = this.breathEngine.getSnapshot();
+  }
+
+  private async _handleBreathPhaseChange(phase: BreathPhase, duration: number) {
+    if (
+      !this.breathConfig.lyriaPhaseModulation ||
+      duration < 4 ||
+      !this.session ||
+      (this.session as any).conn?.readyState !== 1 ||
+      this.playbackState !== 'playing'
+    ) {
+      return;
+    }
+    if (phase !== 'inhale' && phase !== 'exhale') return;
+    try {
+      const base = this._stripUiEffects(this.currentConfig);
+      const nextBrightness = phase === 'inhale' ? 0.68 : 0.3;
+      const nextDensity = phase === 'inhale' ? 0.56 : 0.34;
+      await this.session.setMusicGenerationConfig({
+        musicGenerationConfig: {
+          ...base,
+          brightness: nextBrightness,
+          density: nextDensity,
+        },
+      });
+    } catch {
+      // Ignore transient phase modulation errors so playback stays uninterrupted
+    }
+  }
+
+  private handleBreathConfigChanged(e: CustomEvent<BreathConfig>) {
+    this.breathConfig = { ...e.detail };
+    saveStoredBreathConfig(this.breathConfig);
+    this.breathEngine?.setConfig(this.breathConfig);
+    if (!this.breathSnapshot.running && this.breathEngine) {
+      this.breathSnapshot = this.breathEngine.getSnapshot();
+    }
+  }
+
+  private handleBreathToggle() {
+    if (!this.breathEngine) return;
+    if (this.breathEngine.isActive()) {
+      this.breathEngine.stop();
+      // Restore user's base brightness/density if Lyria phase modulation was enabled
+      if (this.breathConfig.lyriaPhaseModulation && this.session && (this.session as any).conn?.readyState === 1) {
+        const cleanConfig = this._stripUiEffects(this.currentConfig);
+        this.session.setMusicGenerationConfig({ musicGenerationConfig: cleanConfig }).catch(() => {});
+      }
+      this.toastMessage.show('Ритм дыхания остановлен');
+    } else {
+      if (this.audioContext.state === 'suspended') {
+        this.audioContext.resume().catch(() => {});
+      }
+      this.breathEngine.start();
+      if (this.breathConfig.autoSyncBpm) {
+        const aligned = computeAlignedBreathBpm(
+          this.breathConfig.inhale,
+          this.breathConfig.holdIn,
+          this.breathConfig.exhale,
+          this.breathConfig.holdOut,
+        );
+        if (aligned !== this.currentBpm) {
+          this._applyBreathBpm(aligned, false);
+        }
+      }
+      const c = this.breathConfig;
+      const label =
+        c.holdIn > 0 || c.holdOut > 0
+          ? `${c.inhale}·${c.holdIn}·${c.exhale}${c.holdOut > 0 ? `·${c.holdOut}` : ''}`
+          : `${c.inhale}·${c.exhale}`;
+      this.toastMessage.show(`Дыхание запущено (${label} с)`);
+    }
+  }
+
+  private async _applyBreathBpm(bpm: number, showToast = true) {
+    const safeBpm = Math.max(60, Math.min(200, Math.round(bpm)));
+    this.currentBpm = safeBpm;
+    if (this.settingsController) {
+      const cfg = this.settingsController.getAppConfig();
+      cfg.bpm = safeBpm;
+      this.settingsController.setAppConfig(cfg);
+    }
+    this.currentConfig = { ...this.currentConfig, bpm: safeBpm };
+    if (this.session && (this.session as any).conn?.readyState === 1) {
+      try {
+        const cleanConfig = this._stripUiEffects(this.currentConfig);
+        await this.session.setMusicGenerationConfig({ musicGenerationConfig: cleanConfig });
+        if (showToast) {
+          this.toastMessage.show(`Темп музыки установлен: ${safeBpm} BPM`);
+        }
+      } catch (err) {
+        djLog('warn', 'Could not apply breath BPM to session:', err);
+      }
+    } else if (showToast) {
+      this.toastMessage.show(`Темп установлен: ${safeBpm} BPM (применится при Play)`);
+    }
+  }
+
+  private handleBreathSavePreset(
+    e: CustomEvent<{ name: string; subtitle: string; inhale: number; holdIn: number; exhale: number; holdOut: number }>,
+  ) {
+    const d = e.detail;
+    const preset: BreathPreset = {
+      id: `breath-${Date.now()}`,
+      name: d.name,
+      subtitle: d.subtitle,
+      inhale: d.inhale,
+      holdIn: d.holdIn,
+      exhale: d.exhale,
+      holdOut: d.holdOut,
+      custom: true,
+    };
+    this.customBreathPresets = [...this.customBreathPresets, preset];
+    saveCustomBreathPresets(this.customBreathPresets);
+    this.toastMessage.show(`Ритм «${preset.subtitle}» (${preset.name}) сохранён`);
+  }
+
+  private handleBreathDeletePreset(e: CustomEvent<{ id: string }>) {
+    this.customBreathPresets = this.customBreathPresets.filter((p) => p.id !== e.detail.id);
+    saveCustomBreathPresets(this.customBreathPresets);
+  }
+
+  private async handleAudioGuideUpload(e: CustomEvent<{ file: File }>) {
+    const file = e.detail.file;
+    if (!file) return;
+
+    const MAX_BYTES = 100 * 1024 * 1024; // 100 MB safety guard
+    if (file.size > MAX_BYTES) {
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        error: 'Файл слишком большой (максимум 100 МБ).',
+      };
+      return;
+    }
+
+    this._stopAudioGuidePlayback(true);
+    this.audioGuideBuffer = null;
+    this.audioGuideState = {
+      ...this.audioGuideState,
+      fileName: file.name,
+      isDecoding: true,
+      error: null,
+      isPlaying: false,
+      currentTime: 0,
+      duration: 0,
+      analysis: null,
+    };
+
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const decoded = await this.audioContext.decodeAudioData(arrayBuffer.slice(0));
+      const analysis = analyzeAudioRhythm(decoded);
+
+      this.audioGuideBuffer = decoded;
+      this.audioGuideOffsetSec = 0;
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        fileName: file.name,
+        isDecoding: false,
+        error: null,
+        duration: decoded.duration,
+        currentTime: 0,
+        analysis,
+        canDownloadRecording: false,
+      };
+      this.toastMessage.show(
+        analysis.detectedBpm
+          ? `Загружено: ${file.name} (~${analysis.detectedBpm} BPM)`
+          : `Загружено: ${file.name}`,
+      );
+    } catch (err) {
+      djLog('error', 'Failed to decode uploaded audio guide:', err);
+      this.audioGuideBuffer = null;
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        fileName: null,
+        isDecoding: false,
+        error: 'Не удалось прочитать аудиофайл. Попробуйте MP3, WAV, M4A, OGG или WebM.',
+        duration: 0,
+        currentTime: 0,
+        analysis: null,
+        canDownloadRecording: false,
+      };
+    }
+  }
+
+  private async handleAudioGuideRecordStart() {
+    if (this.audioGuideState.isRecording) return;
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        error: 'Запись с микрофона не поддерживается в этом браузере. Загрузите готовый аудиофайл.',
+      };
+      return;
+    }
+
+    // Pause active audio guide so the microphone captures a clean take
+    if (this.audioGuideState.isPlaying) {
+      this._pauseAudioGuidePlayback();
+    }
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+
+    this.dictaphoneCancelFlag = false;
+    this.dictaphoneChunks = [];
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      this.dictaphoneStream = stream;
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const mimeType =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || ''
+          : '';
+
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      this.dictaphoneRecorder = recorder;
+
+      // Live mic level meter
+      const micSource = this.audioContext.createMediaStreamSource(stream);
+      const analyser = this.audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.55;
+      micSource.connect(analyser);
+      this.dictaphoneMicSource = micSource;
+      this.dictaphoneAnalyser = analyser;
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          this.dictaphoneChunks.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const wasCancelled = this.dictaphoneCancelFlag;
+        const recordedMime = recorder.mimeType || mimeType || 'audio/webm';
+        const chunks = this.dictaphoneChunks.slice();
+        this._cleanupDictaphone();
+
+        if (wasCancelled || chunks.length === 0) {
+          this.audioGuideState = {
+            ...this.audioGuideState,
+            isRecording: false,
+            recordingSeconds: 0,
+            recordingLevel: 0,
+          };
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: recordedMime });
+        const timeTag = new Date().toTimeString().slice(0, 5).replace(':', '-');
+        const label = `Диктофон ${timeTag}.wav`;
+
+        this.audioGuideState = {
+          ...this.audioGuideState,
+          isRecording: false,
+          recordingSeconds: 0,
+          recordingLevel: 0,
+          isDecoding: true,
+          error: null,
+          fileName: label,
+        };
+
+        try {
+          const arrayBuffer = await blob.arrayBuffer();
+          const decoded = await this.audioContext.decodeAudioData(arrayBuffer.slice(0));
+          const analysis = analyzeAudioRhythm(decoded);
+
+          this._stopAudioGuidePlayback(true);
+          this.audioGuideBuffer = decoded;
+          this.audioGuideOffsetSec = 0;
+          this.audioGuideState = {
+            ...this.audioGuideState,
+            fileName: label,
+            isDecoding: false,
+            error: null,
+            isPlaying: false,
+            currentTime: 0,
+            duration: decoded.duration,
+            analysis,
+            canDownloadRecording: true,
+          };
+          this.toastMessage.show(
+            analysis.detectedBpm
+              ? `Запись готова (${Math.round(decoded.duration)} с, ~${analysis.detectedBpm} BPM)`
+              : `Запись готова (${Math.round(decoded.duration)} с)`,
+          );
+        } catch (decodeErr) {
+          djLog('error', 'Failed to decode dictaphone recording:', decodeErr);
+          this.audioGuideState = {
+            ...this.audioGuideState,
+            fileName: null,
+            isDecoding: false,
+            error: 'Не удалось обработать запись. Попробуйте записать чуть дольше (от 2 секунд).',
+            duration: 0,
+            currentTime: 0,
+            analysis: null,
+            canDownloadRecording: false,
+          };
+        }
+      };
+
+      recorder.start(250);
+      this.dictaphoneStartedAtMs = performance.now();
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        isRecording: true,
+        recordingSeconds: 0,
+        recordingLevel: 0,
+        error: null,
+      };
+
+      this.dictaphoneMeterIntervalId = window.setInterval(() => {
+        if (!this.dictaphoneAnalyser || !this.audioGuideState.isRecording) return;
+        this.dictaphoneAnalyser.getFloatTimeDomainData(this.dictaphoneMeterData);
+        let sum = 0;
+        for (let i = 0; i < this.dictaphoneMeterData.length; i++) {
+          const v = this.dictaphoneMeterData[i];
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / this.dictaphoneMeterData.length);
+        const level = Math.min(1, rms * 4.5);
+        const elapsed = (performance.now() - this.dictaphoneStartedAtMs) / 1000;
+
+        // Auto-stop after 10 minutes to protect browser memory
+        if (elapsed >= 600) {
+          this.handleAudioGuideRecordStop();
+          return;
+        }
+
+        this.audioGuideState = {
+          ...this.audioGuideState,
+          recordingSeconds: elapsed,
+          recordingLevel: level,
+        };
+      }, 65);
+    } catch (err: any) {
+      this._cleanupDictaphone();
+      const denied = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError';
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        isRecording: false,
+        recordingSeconds: 0,
+        recordingLevel: 0,
+        error: denied
+          ? 'Доступ к микрофону запрещён. Разрешите микрофон в настройках браузера и повторите.'
+          : 'Не удалось включить микрофон. Проверьте подключение устройства.',
+      };
+    }
+  }
+
+  private handleAudioGuideRecordStop() {
+    if (this.dictaphoneRecorder && this.dictaphoneRecorder.state !== 'inactive') {
+      this.dictaphoneCancelFlag = false;
+      try {
+        this.dictaphoneRecorder.stop();
+      } catch {
+        this._cleanupDictaphone();
+      }
+    }
+  }
+
+  private handleAudioGuideRecordCancel() {
+    this.dictaphoneCancelFlag = true;
+    if (this.dictaphoneRecorder && this.dictaphoneRecorder.state !== 'inactive') {
+      try {
+        this.dictaphoneRecorder.stop();
+      } catch {
+        this._cleanupDictaphone();
+      }
+    } else {
+      this._cleanupDictaphone();
+    }
+    this.audioGuideState = {
+      ...this.audioGuideState,
+      isRecording: false,
+      recordingSeconds: 0,
+      recordingLevel: 0,
+    };
+  }
+
+  private handleAudioGuideRecordDownload() {
+    if (!this.audioGuideBuffer) return;
+    const buf = this.audioGuideBuffer;
+    const numChannels = Math.min(2, buf.numberOfChannels);
+    const length = buf.length;
+    const int16 = new Int16Array(length * numChannels);
+    for (let i = 0; i < length; i++) {
+      for (let ch = 0; ch < numChannels; ch++) {
+        const sample = Math.max(-1, Math.min(1, buf.getChannelData(ch)[i]));
+        int16[i * numChannels + ch] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      }
+    }
+    const wavBlob = pcmToWav(
+      new Uint8Array(int16.buffer),
+      numChannels,
+      buf.sampleRate,
+      16,
+    );
+    const baseName = (this.audioGuideState.fileName || 'dictaphone-rhythm.wav').replace(/\.[^.]+$/, '');
+    downloadBlob(wavBlob, `${baseName}.wav`);
+  }
+
+  private _cleanupDictaphone() {
+    if (this.dictaphoneMeterIntervalId !== undefined) {
+      clearInterval(this.dictaphoneMeterIntervalId);
+      this.dictaphoneMeterIntervalId = undefined;
+    }
+    if (this.dictaphoneMicSource) {
+      try {
+        this.dictaphoneMicSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.dictaphoneMicSource = null;
+    }
+    this.dictaphoneAnalyser = null;
+    if (this.dictaphoneStream) {
+      for (const track of this.dictaphoneStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      this.dictaphoneStream = null;
+    }
+    this.dictaphoneRecorder = null;
+    this.dictaphoneChunks = [];
+  }
+
+  private handleAudioGuideRemove() {
+    this._cleanupDictaphone();
+    this._stopAudioGuidePlayback(true);
+    this.audioGuideBuffer = null;
+    this.audioGuideOffsetSec = 0;
+    this.audioGuideState = {
+      ...this.audioGuideState,
+      fileName: null,
+      isDecoding: false,
+      error: null,
+      isPlaying: false,
+      currentTime: 0,
+      duration: 0,
+      analysis: null,
+      isRecording: false,
+      recordingSeconds: 0,
+      recordingLevel: 0,
+      canDownloadRecording: false,
+    };
+    this.breathEngine?.setExternalEnvelope('off', null);
+  }
+
+  private handleAudioGuideToggle() {
+    if (!this.audioGuideBuffer) return;
+    if (this.audioGuideState.isPlaying) {
+      this._pauseAudioGuidePlayback();
+    } else {
+      this._startAudioGuidePlayback();
+    }
+  }
+
+  private handleAudioGuideSeek(e: CustomEvent<{ time: number }>) {
+    if (!this.audioGuideBuffer) return;
+    const clamped = Math.max(0, Math.min(this.audioGuideBuffer.duration, e.detail.time));
+    const wasPlaying = this.audioGuideState.isPlaying;
+    this.audioGuideOffsetSec = clamped;
+    this.audioGuideState = { ...this.audioGuideState, currentTime: clamped };
+    if (wasPlaying) {
+      this._stopAudioGuideSourceOnly();
+      this._startAudioGuidePlayback();
+    }
+  }
+
+  private handleAudioGuideSetting(e: CustomEvent<Partial<AudioGuideUiState>>) {
+    const patch = e.detail;
+    const next = { ...this.audioGuideState, ...patch };
+    this.audioGuideState = next;
+
+    if (typeof patch.volume === 'number' && this.audioGuideGainNode) {
+      this.audioGuideGainNode.gain.setTargetAtTime(patch.volume, this.audioContext.currentTime, 0.03);
+    }
+    if (typeof patch.playbackRate === 'number' && this.audioGuideSource) {
+      // Snapshot current playback position before changing playback rate
+      this.audioGuideOffsetSec = this._getCurrentAudioGuideTime();
+      this.audioGuideStartedCtxTime = this.audioContext.currentTime;
+      this.audioGuideSource.playbackRate.setTargetAtTime(
+        patch.playbackRate,
+        this.audioContext.currentTime,
+        0.02,
+      );
+    }
+    if (typeof patch.loop === 'boolean' && this.audioGuideSource) {
+      this.audioGuideSource.loop = patch.loop;
+    }
+    if (patch.followMode !== undefined && (patch.followMode === 'off' || !next.isPlaying)) {
+      this.breathEngine?.setExternalEnvelope('off', null);
+    }
+  }
+
+  private _getCurrentAudioGuideTime(): number {
+    if (!this.audioGuideBuffer) return 0;
+    const dur = this.audioGuideBuffer.duration;
+    if (!this.audioGuideState.isPlaying || dur <= 0) {
+      return Math.max(0, Math.min(dur, this.audioGuideOffsetSec));
+    }
+    const elapsed = (this.audioContext.currentTime - this.audioGuideStartedCtxTime) * this.audioGuideState.playbackRate;
+    const raw = this.audioGuideOffsetSec + elapsed;
+    if (this.audioGuideState.loop) {
+      return ((raw % dur) + dur) % dur;
+    }
+    return Math.min(dur, Math.max(0, raw));
+  }
+
+  private _stopAudioGuideSourceOnly() {
+    if (this.audioGuideSource) {
+      this.audioGuideSource.onended = null;
+      try {
+        this.audioGuideSource.stop();
+        this.audioGuideSource.disconnect();
+      } catch {
+        // Ignore already stopped source
+      }
+      this.audioGuideSource = null;
+    }
+  }
+
+  private _startAudioGuidePlayback() {
+    if (!this.audioGuideBuffer) return;
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+    this._stopAudioGuideSourceOnly();
+
+    const dur = this.audioGuideBuffer.duration;
+    if (!this.audioGuideState.loop && this.audioGuideOffsetSec >= dur - 0.05) {
+      this.audioGuideOffsetSec = 0;
+    }
+
+    const src = this.audioContext.createBufferSource();
+    src.buffer = this.audioGuideBuffer;
+    src.loop = this.audioGuideState.loop;
+    src.playbackRate.value = this.audioGuideState.playbackRate;
+
+    src.connect(this.audioGuideAnalyser);
+    src.connect(this.audioGuideGainNode);
+
+    const startOffset = Math.max(0, Math.min(dur, this.audioGuideOffsetSec));
+    this.audioGuideStartedCtxTime = this.audioContext.currentTime;
+    this.audioGuideSource = src;
+
+    src.onended = () => {
+      if (this.audioGuideSource === src && !this.audioGuideState.loop) {
+        this._stopAudioGuidePlayback(true);
+      }
+    };
+
+    src.start(0, startOffset);
+    this.audioGuideState = { ...this.audioGuideState, isPlaying: true };
+
+    if (this.audioGuideIntervalId === undefined) {
+      this.audioGuideIntervalId = window.setInterval(() => this._tickAudioGuide(), 60);
+    }
+  }
+
+  private _pauseAudioGuidePlayback() {
+    this.audioGuideOffsetSec = this._getCurrentAudioGuideTime();
+    this._stopAudioGuideSourceOnly();
+    if (this.audioGuideIntervalId !== undefined) {
+      clearInterval(this.audioGuideIntervalId);
+      this.audioGuideIntervalId = undefined;
+    }
+    this.audioGuideSmoothedEnv = 0;
+    this.breathEngine?.setExternalEnvelope('off', null);
+    this.audioGuideState = {
+      ...this.audioGuideState,
+      isPlaying: false,
+      currentTime: this.audioGuideOffsetSec,
+    };
+  }
+
+  private _stopAudioGuidePlayback(resetOffset: boolean) {
+    this._stopAudioGuideSourceOnly();
+    if (this.audioGuideIntervalId !== undefined) {
+      clearInterval(this.audioGuideIntervalId);
+      this.audioGuideIntervalId = undefined;
+    }
+    if (resetOffset) {
+      this.audioGuideOffsetSec = 0;
+    }
+    this.audioGuideSmoothedEnv = 0;
+    this.breathEngine?.setExternalEnvelope('off', null);
+    if (this.audioGuideState.isPlaying || (resetOffset && this.audioGuideState.currentTime !== 0)) {
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        isPlaying: false,
+        currentTime: resetOffset ? 0 : this.audioGuideOffsetSec,
+      };
+    }
+  }
+
+  private _tickAudioGuide() {
+    if (!this.audioGuideState.isPlaying || !this.audioGuideBuffer) return;
+    const currentTime = this._getCurrentAudioGuideTime();
+
+    // Update live envelope modulation when user picked 'wave' or 'duck'
+    const mode = this.audioGuideState.followMode;
+    if (mode !== 'off') {
+      this.audioGuideAnalyser.getFloatTimeDomainData(this.audioGuideTimeData);
+      let sum = 0;
+      for (let i = 0; i < this.audioGuideTimeData.length; i++) {
+        const s = this.audioGuideTimeData[i];
+        sum += s * s;
+      }
+      const rms = Math.sqrt(sum / this.audioGuideTimeData.length);
+      // Scale RMS softly into 0..1 perceptual range
+      const normalized = Math.min(1, rms * 3.8);
+      const smoothing = mode === 'duck' ? 0.35 : 0.16;
+      this.audioGuideSmoothedEnv =
+        this.audioGuideSmoothedEnv * (1 - smoothing) + normalized * smoothing;
+      this.breathEngine?.setExternalEnvelope(mode, this.audioGuideSmoothedEnv);
+    } else {
+      this.breathEngine?.setExternalEnvelope('off', null);
+    }
+
+    // Re-render waveform playhead smoothly when modal is open, or lightly for badge when closed
+    if (this.isBreathModalOpen || Math.floor(currentTime) !== Math.floor(this.audioGuideState.currentTime)) {
+      this.audioGuideState = {
+        ...this.audioGuideState,
+        currentTime,
+      };
+    }
+  }
+
   private handleVinylSettingChanged(e: CustomEvent<{key: string, value: number | boolean}>) {
       const { key, value } = e.detail;
       switch (key) {
@@ -3805,6 +4611,11 @@ class PromptDj extends LitElement {
           <mic-sync-button
               @click=${() => this.isMicSyncModalOpen = true}
               title="Захват ритма и мотива с микрофона (BPM & Scale)"></mic-sync-button>
+          <breath-button
+              .active=${this.breathSnapshot.running}
+              .audioGuideActive=${this.audioGuideState.isPlaying}
+              @click=${() => this.isBreathModalOpen = true}
+              title="Ритм дыхания для медитации и свой аудио-ритм (диктофон / MP3)"></breath-button>
           <reset-button @click=${this.handleReset} title="Reset Settings and Audio"></reset-button>
           <settings-button @click=${() => this.isSettingsModalOpen = true} title="Open Settings"></settings-button>
           <info-button @click=${() => this.isInfoModalOpen = true} title="Справка & Вики (F.A.Q. и руководство)"></info-button>
@@ -3850,6 +4661,16 @@ class PromptDj extends LitElement {
               <span class="sleep-moon">🌙</span>
               <span class="sleep-time">${this.formatSleepTimer(this.sleepTimerRemainingSeconds)}</span>
             </div>
+          ` : ''}
+          ${this.breathSnapshot.running || this.audioGuideState.isPlaying ? html`
+            <button
+              class="breath-live-btn ${this.breathSnapshot.running ? `phase-${this.breathSnapshot.phase}` : ''}"
+              @click=${() => (this.isBreathModalOpen = true)}
+              title="Открыть панель дыхания и аудио-ритма">
+              ${this.breathSnapshot.running
+                ? html`<span>${this.breathSnapshot.phaseLabel}</span><span>·</span><span>${this.breathSnapshot.phaseRemaining >= 10 ? Math.ceil(this.breathSnapshot.phaseRemaining) : this.breathSnapshot.phaseRemaining.toFixed(1)} с</span>`
+                : html`<span>Аудио-ритм</span><span>·</span><span>${this.formatSleepTimer(Math.floor(this.audioGuideState.currentTime))}</span>`}
+            </button>
           ` : ''}
         </div>
       </div>
@@ -3917,6 +4738,29 @@ class PromptDj extends LitElement {
         @stop-now=${this.handleSleepTimerStopNow}
         @closed=${this.handleSleepTimerClosed}
       ></sleep-timer-modal>
+      <breath-modal
+        .active=${this.isBreathModalOpen}
+        .config=${this.breathConfig}
+        .snapshot=${this.breathSnapshot}
+        .customPresets=${this.customBreathPresets}
+        .currentAppBpm=${this.currentBpm}
+        .audioGuide=${this.audioGuideState}
+        @closed=${() => (this.isBreathModalOpen = false)}
+        @breath-config-changed=${this.handleBreathConfigChanged}
+        @breath-toggle=${this.handleBreathToggle}
+        @breath-sync-bpm=${(e: CustomEvent<{ bpm: number }>) => this._applyBreathBpm(e.detail.bpm, true)}
+        @breath-save-preset=${this.handleBreathSavePreset}
+        @breath-delete-preset=${this.handleBreathDeletePreset}
+        @audio-guide-upload=${this.handleAudioGuideUpload}
+        @audio-guide-remove=${this.handleAudioGuideRemove}
+        @audio-guide-toggle=${this.handleAudioGuideToggle}
+        @audio-guide-seek=${this.handleAudioGuideSeek}
+        @audio-guide-setting=${this.handleAudioGuideSetting}
+        @audio-guide-record-start=${this.handleAudioGuideRecordStart}
+        @audio-guide-record-stop=${this.handleAudioGuideRecordStop}
+        @audio-guide-record-cancel=${this.handleAudioGuideRecordCancel}
+        @audio-guide-record-download=${this.handleAudioGuideRecordDownload}
+      ></breath-modal>
       `;
   }
 
@@ -4062,5 +4906,7 @@ declare global {
     'preset-manager-modal': import('./components/preset-manager-modal').PresetManagerModal; // New
     'confirmation-modal': import('./components/confirmation-modal').ConfirmationModal; // New
     'sleep-timer-modal': import('./components/sleep-timer-modal').SleepTimerModal; // Sleep Timer Modal
+    'breath-button': import('./components/breath-button').BreathButton;
+    'breath-modal': import('./components/breath-modal').BreathModal;
   }
 }

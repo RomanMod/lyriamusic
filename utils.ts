@@ -2,8 +2,12 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import {Blob as GenAiBlob} from '@google/genai'; // Renamed to avoid conflict with DOM Blob
 import { COLORS } from './core/constants';
+
+interface GenAiBlob {
+  data: string;
+  mimeType: string;
+}
 
 function encode(bytes: Uint8Array): string {
   let binary = '';
@@ -163,7 +167,9 @@ async function checkInternetConnection(): Promise<boolean> {
     return false;
   }
   try {
-    const response = await fetch('/index.html', {
+    const rawBase: string = (import.meta as any).env?.BASE_URL || '/';
+    const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+    const response = await fetch(`${base}api/health`, {
       method: 'HEAD',
       cache: 'no-store'
     });

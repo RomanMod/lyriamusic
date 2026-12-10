@@ -330,7 +330,12 @@ async function startServer() {
   // Lightweight health endpoint for connectivity checks
   const healthHandler = (_req: express.Request, res: express.Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json({ ok: true });
+    res.status(200).json({
+      ok: true,
+      version: '0.7.1-diag.1',
+      hasSse: true,
+      serverTime: new Date().toISOString(),
+    });
   };
   app.get('/api/health', healthHandler);
   app.get(`${BASE_PATH}/api/health`, healthHandler);

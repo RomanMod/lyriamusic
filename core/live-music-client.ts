@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { pushDebugLog, setDebugTransport } from './debug-log';
 import type {
   LiveMusicGenerationConfig,
   LiveMusicServerMessage,
@@ -49,7 +50,7 @@ const COMMAND_TIMEOUT_MS = 15_000;
 const WS_APP_PING_INTERVAL_MS = 12_000;
 
 // If WebSocket upgrade is blocked by mobile carrier/WebView/auth proxy in this browser session,
-// remember it so reconnects don't waste time failing WS again before switching to HTTPS SSE.
+// remember it so reconnects switch straight to HTTPS SSE.
 let wsUpgradeBlockedInSession = false;
 
 function getNormalizedBase(): string {
@@ -57,13 +58,29 @@ function getNormalizedBase(): string {
   return rawBase.replace(/\/+$/, '');
 }
 
+function getHttpApiBaseCandidates(): string[] {
+  const origin = window.location.origin;
+  const normBase = getNormalizedBase();
+  let pageDirUrl = origin;
+  try {
+    const dir = new URL('.', window.location.href).toString().replace(/\/+$/, '');
+    pageDirUrl = dir;
+  } catch {
+    // Ignore URL parse error
+  }
+
+  return Array.from(
+    new Set([
+      `${origin}${normBase}`,
+      `${origin}`,
+      pageDirUrl,
+    ]),
+  );
+}
+
 function buildLiveMusicWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}${getNormalizedBase()}/api/live-music`;
-}
-
-function buildLiveMusicHttpUrl(suffix: 'sse' | 'cmd' | 'close'): string {
-  return `${window.location.origin}${getNormalizedBase()}/api/live-music/${suffix}`;
 }
 
 function dispatchServerPayload(
@@ -86,11 +103,16 @@ function connectViaWebSocket(
 ): Promise<ClientLiveMusicSession> {
   return new Promise<ClientLiveMusicSession>((resolve, reject) => {
     const wsUrl = buildLiveMusicWsUrl();
+    setDebugTransport('ws (connecting)');
+    pushDebugLog('info', 'ws', `Opening WebSocket: ${wsUrl}`);
+
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl);
     } catch (err) {
-      reject(err instanceof Error ? err : new Error(String(err)));
+      const msg = err instanceof Error ? err.message : String(err);
+      pushDebugLog('error', 'ws', `new WebSocket() threw: ${msg}`);
+      reject(err instanceof Error ? err : new Error(msg));
       return;
     }
 
@@ -142,6 +164,7 @@ function connectViaWebSocket(
       if (!isSettled) {
         isSettled = true;
         stopPingTimer();
+        pushDebugLog('warn', 'ws', `WS handshake timeout (${WS_HANDSHAKE_TIMEOUT_MS}ms), switching to SSE fallback`);
         try {
           ws.close(1000, 'Connection timed out');
         } catch {
@@ -232,6 +255,10 @@ function connectViaWebSocket(
       },
     };
 
+    ws.onopen = () => {
+      pushDebugLog('info', 'ws', 'Browser WS TCP opened, waiting for upstream Gemini session...');
+    };
+
     ws.onmessage = (event: MessageEvent) => {
       if (typeof event.data !== 'string') return;
 
@@ -251,6 +278,8 @@ function connectViaWebSocket(
             isConnected = true;
             clearConnectTimer();
             startPingTimer();
+            setDebugTransport('WebSocket');
+            pushDebugLog('success', 'ws', 'WebSocket connected & upstream ready');
             resolve(session);
           }
           break;
@@ -271,9 +300,9 @@ function connectViaWebSocket(
             if (msg.ok) {
               pending.resolve();
             } else {
-              pending.reject(
-                new Error(typeof msg.error === 'string' && msg.error ? msg.error : 'Server command failed'),
-              );
+              const errMsg = typeof msg.error === 'string' && msg.error ? msg.error : 'Server command failed';
+              pushDebugLog('error', 'ws', `Command ack failed: ${errMsg}`);
+              pending.reject(new Error(errMsg));
             }
           }
           break;
@@ -282,6 +311,7 @@ function connectViaWebSocket(
           const errMessage =
             typeof msg.message === 'string' && msg.message ? msg.message : 'WebSocket error event';
           lastServerError = errMessage;
+          pushDebugLog('error', 'ws', `Server error message: ${errMessage}`);
           if (!isSettled) {
             isSettled = true;
             clearConnectTimer();
@@ -301,6 +331,7 @@ function connectViaWebSocket(
           const code = typeof msg.code === 'number' ? msg.code : 1006;
           const reason = typeof msg.reason === 'string' ? msg.reason : '';
           const wasClean = typeof msg.wasClean === 'boolean' ? msg.wasClean : false;
+          pushDebugLog('warn', 'ws', `Server sent close message: code=${code}, reason="${reason}"`);
           if (!isSettled) {
             isSettled = true;
             clearConnectTimer();
@@ -317,8 +348,8 @@ function connectViaWebSocket(
     };
 
     ws.onerror = () => {
+      pushDebugLog('warn', 'ws', `ws.onerror fired (readyState=${ws.readyState}, settled=${isSettled})`);
       if (!isSettled) {
-        // Wait for close frame/event carrying the close code
         return;
       }
       callbacks.onerror?.({
@@ -330,6 +361,11 @@ function connectViaWebSocket(
     ws.onclose = (event: CloseEvent) => {
       clearConnectTimer();
       stopPingTimer();
+      pushDebugLog('warn', 'ws', `ws.onclose: code=${event.code}, wasClean=${event.wasClean}, reason="${event.reason || ''}"`, {
+        settled: isSettled,
+        lastServerError,
+      });
+
       if (!isSettled) {
         isSettled = true;
         const shouldFallbackToSse = !lastServerError && (event.code === 1006 || event.code === 1005 || !event.wasClean);
@@ -360,9 +396,11 @@ function connectViaSse(
   callbacks: LiveMusicCallbacks,
 ): Promise<ClientLiveMusicSession> {
   return new Promise<ClientLiveMusicSession>((resolve, reject) => {
-    const sseUrl = buildLiveMusicHttpUrl('sse');
-    const cmdUrl = buildLiveMusicHttpUrl('cmd');
-    const closeUrl = buildLiveMusicHttpUrl('close');
+    const baseCandidates = getHttpApiBaseCandidates();
+    let activeApiBase = baseCandidates[0];
+
+    setDebugTransport('HTTPS SSE (connecting)');
+    pushDebugLog('info', 'sse', 'Starting HTTPS SSE fallback', { candidates: baseCandidates });
 
     const abortController = new AbortController();
     let sessionId = '';
@@ -383,6 +421,7 @@ function connectViaSse(
     const connectTimer = setTimeout(() => {
       if (!isSettled) {
         isSettled = true;
+        pushDebugLog('error', 'sse', `SSE connect timeout (${SSE_CONNECT_TIMEOUT_MS}ms)`);
         cleanupTransport(false);
         reject(new Error('Превышено время ожидания HTTPS-потока музыки'));
       }
@@ -410,7 +449,7 @@ function connectViaSse(
       }
       if (notifyServer && sessionId) {
         try {
-          fetch(closeUrl, {
+          fetch(`${activeApiBase}/api/live-music/close`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin',
@@ -427,6 +466,7 @@ function connectViaSse(
       if (isClosed || !sessionId) {
         throw new Error('Соединение с сервером не активно');
       }
+      const cmdUrl = `${activeApiBase}/api/live-music/cmd`;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), COMMAND_TIMEOUT_MS);
       try {
@@ -438,12 +478,18 @@ function connectViaSse(
           signal: controller.signal,
         });
         let data: any = null;
+        let rawText = '';
         try {
-          data = await res.json();
+          rawText = await res.text();
+          data = JSON.parse(rawText);
         } catch {
           data = null;
         }
         if (!res.ok || !data?.ok) {
+          pushDebugLog('error', 'sse', `POST ${cmdUrl} failed: status=${res.status}`, {
+            type: payload.type,
+            bodySnippet: rawText.slice(0, 200),
+          });
           throw new Error(data?.error || `Ошибка команды сервера (${res.status})`);
         }
       } finally {
@@ -502,6 +548,7 @@ function connectViaSse(
         case 'session': {
           if (typeof msg.sessionId === 'string') {
             sessionId = msg.sessionId;
+            pushDebugLog('info', 'sse', `SSE session assigned: ${sessionId.slice(0, 8)}...`);
           }
           break;
         }
@@ -513,6 +560,8 @@ function connectViaSse(
             isSettled = true;
             isConnected = true;
             clearConnectTimer();
+            setDebugTransport('HTTPS SSE');
+            pushDebugLog('success', 'sse', `SSE stream connected via ${activeApiBase}`);
             resolve(session);
           }
           break;
@@ -525,6 +574,7 @@ function connectViaSse(
           const errMessage =
             typeof msg.message === 'string' && msg.message ? msg.message : 'Live Music stream error';
           lastServerError = errMessage;
+          pushDebugLog('error', 'sse', `SSE server error: ${errMessage}`);
           if (!isSettled) {
             isSettled = true;
             clearConnectTimer();
@@ -539,6 +589,7 @@ function connectViaSse(
           const code = typeof msg.code === 'number' ? msg.code : 1006;
           const reason = typeof msg.reason === 'string' ? msg.reason : '';
           const wasClean = typeof msg.wasClean === 'boolean' ? msg.wasClean : false;
+          pushDebugLog('warn', 'sse', `SSE upstream closed: code=${code}, reason="${reason}"`);
           if (!isSettled) {
             isSettled = true;
             clearConnectTimer();
@@ -555,28 +606,65 @@ function connectViaSse(
       }
     };
 
-    // Prefer fetch() + ReadableStream (sends cookies & reads auth status codes cleanly on all mobile browsers)
+    // Prefer fetch() + ReadableStream (sends cookies & probes candidate routes cleanly on 404)
     if (typeof fetch === 'function' && typeof ReadableStream !== 'undefined') {
       (async () => {
         try {
-          const response = await fetch(sseUrl, {
-            method: 'GET',
-            headers: { Accept: 'text/event-stream' },
-            credentials: 'same-origin',
-            cache: 'no-store',
-            signal: abortController.signal,
-          });
+          let response: Response | null = null;
+          let lastAttemptDetail = '';
 
-          const contentType = (response.headers.get('content-type') || '').toLowerCase();
-          if (response.status === 401 || response.status === 403) {
-            throw new Error('Требуется вход или обновление страницы (проверьте доступ к приложению)');
+          for (const candidateBase of baseCandidates) {
+            const candidateUrl = `${candidateBase}/api/live-music/sse`;
+            pushDebugLog('info', 'sse', `Trying SSE URL: ${candidateUrl}`);
+
+            const res = await fetch(candidateUrl, {
+              method: 'GET',
+              headers: { Accept: 'text/event-stream' },
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: abortController.signal,
+            });
+
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (res.ok && ct.includes('text/event-stream')) {
+              activeApiBase = candidateBase;
+              response = res;
+              break;
+            }
+
+            let errBody = '';
+            try {
+              errBody = (await res.text()).slice(0, 220);
+            } catch {
+              errBody = '';
+            }
+
+            pushDebugLog('warn', 'sse', `SSE candidate failed: ${res.status} (${candidateUrl})`, {
+              redirected: res.redirected,
+              finalUrl: res.url,
+              contentType: ct,
+              bodySnippet: errBody,
+            });
+
+            if (res.status === 401 || res.status === 403) {
+              throw new Error('Требуется вход или обновление страницы (проверьте доступ к приложению)');
+            }
+
+            lastAttemptDetail = `${res.status} (${candidateUrl})`;
+
+            // Try next candidate on 404 or HTML fallback page
+            if (res.status !== 404 && ct.includes('text/event-stream')) {
+              throw new Error(`Сервер вернул ошибку ${res.status}`);
+            }
+            if (res.status !== 404 && res.ok) {
+              throw new Error(`Неожиданный ответ ${res.status} (${ct || 'no content-type'})`);
+            }
           }
-          if (!response.ok) {
-            throw new Error(`Сервер вернул ошибку ${response.status}`);
+
+          if (!response) {
+            throw new Error(`Сервер вернул 404 (${lastAttemptDetail}). Откройте «Логи» в углу экрана.`);
           }
-          if (!contentType.includes('text/event-stream')) {
-            throw new Error('Не удалось открыть поток (возможно, истекла сессия — обновите страницу)');
-          }
+
           if (!response.body) {
             throw new Error('Браузер не поддерживает чтение аудиопотока');
           }
@@ -590,7 +678,6 @@ function connectViaSse(
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
 
-            // Normalize CRLF if a proxy rewrites line endings
             if (buffer.includes('\r\n')) {
               buffer = buffer.replace(/\r\n/g, '\n');
             }
@@ -618,6 +705,7 @@ function connectViaSse(
           if (!isClosed) {
             clearConnectTimer();
             cleanupTransport(false);
+            pushDebugLog('warn', 'sse', 'SSE reader loop ended (stream closed)');
             if (!isSettled) {
               isSettled = true;
               reject(new Error(lastServerError || 'Поток данных закрылся до запуска'));
@@ -630,6 +718,8 @@ function connectViaSse(
           clearConnectTimer();
           cleanupTransport(false);
           const msg = lastServerError || (err instanceof Error ? err.message : String(err));
+          setDebugTransport('error');
+          pushDebugLog('error', 'sse', `SSE transport failed: ${msg}`);
           if (!isSettled) {
             isSettled = true;
             reject(new Error(msg));
@@ -643,7 +733,9 @@ function connectViaSse(
 
     // Fallback to native EventSource if ReadableStream is unavailable
     if (typeof EventSource !== 'undefined') {
-      const es = new EventSource(sseUrl, { withCredentials: true });
+      const esUrl = `${activeApiBase}/api/live-music/sse`;
+      pushDebugLog('info', 'sse', `Trying native EventSource: ${esUrl}`);
+      const es = new EventSource(esUrl, { withCredentials: true });
       eventSourceFallback = es;
       es.onmessage = (evt: MessageEvent) => {
         if (typeof evt.data === 'string') {
@@ -653,6 +745,7 @@ function connectViaSse(
       es.onerror = () => {
         clearConnectTimer();
         cleanupTransport(false);
+        pushDebugLog('error', 'sse', 'Native EventSource error');
         if (!isSettled) {
           isSettled = true;
           reject(new Error(lastServerError || 'Не удалось открыть поток музыки'));
@@ -672,6 +765,7 @@ export async function connectLiveMusicSession(
   callbacks: LiveMusicCallbacks,
 ): Promise<ClientLiveMusicSession> {
   if (wsUpgradeBlockedInSession) {
+    pushDebugLog('info', 'net', 'WS marked blocked in session, using HTTPS SSE directly');
     return connectViaSse(callbacks);
   }
 

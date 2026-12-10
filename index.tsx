@@ -54,6 +54,10 @@ import './components/breath-modal'; // Breathing meditation rhythm & audio guide
 import './components/preset-manager-modal'; // New
 import './components/confirmation-modal'; // New
 import './components/sleep-timer-modal'; // Sleep timer modal
+// [DEBUG_LOG_BLOCK_START] Temporary mobile diagnostic logs (safe to remove after debugging)
+import './components/debug-log-drawer';
+import { installGlobalErrorLogHooks, pushDebugLog } from './core/debug-log';
+// [DEBUG_LOG_BLOCK_END]
 
 import {
   BreathEngine,
@@ -97,7 +101,16 @@ declare global {
   }
 }
 
+installGlobalErrorLogHooks();
+
 export function djLog(level: 'info' | 'warn' | 'error' | 'success', msg: string, data?: any) {
+  // [DEBUG_LOG_BLOCK] Skip repetitive per-chunk logs so network/connection diagnostics stay visible
+  if (
+    !msg.startsWith('Received audio chunk from Lyria!') &&
+    !msg.startsWith('Audio buffer decoded:')
+  ) {
+    pushDebugLog(level, 'app', msg, data);
+  }
   if (!ENABLE_LOGGING && level !== 'error') return;
   const prefix = `[PromptDJ]`;
   if (level === 'error') console.error(prefix, msg, data !== undefined ? data : '');
@@ -5139,6 +5152,8 @@ class PromptDj extends LitElement {
         @audio-guide-record-cancel=${this.handleAudioGuideRecordCancel}
         @audio-guide-record-download=${this.handleAudioGuideRecordDownload}
       ></breath-modal>
+      <!-- [DEBUG_LOG_BLOCK] Remove this element and its import when debugging is done -->
+      <debug-log-drawer></debug-log-drawer>
       `;
   }
 

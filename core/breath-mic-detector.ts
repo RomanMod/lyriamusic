@@ -550,16 +550,16 @@ export class BreathMicDetector {
     }
 
     // Update smooth breath wave 0..1 that guides music filter & swell
-    const activeStrength = Math.max(0.35, Math.min(1, 0.45 + this.signalLevel * 0.55));
+    const activeStrength = Math.max(0.45, Math.min(1, 0.5 + this.signalLevel * 0.5));
     if (this.phase === 'inhale') {
-      this.breathWaveLevel = Math.min(1, this.breathWaveLevel + dt * 0.28 * activeStrength);
+      this.breathWaveLevel = Math.min(1, this.breathWaveLevel + dt * 0.52 * activeStrength);
     } else if (this.phase === 'holdIn') {
-      this.breathWaveLevel = Math.min(1, this.breathWaveLevel + dt * 0.05);
+      this.breathWaveLevel = Math.min(1, this.breathWaveLevel + dt * 0.08);
     } else if (this.phase === 'exhale') {
-      this.breathWaveLevel = Math.max(0, this.breathWaveLevel - dt * 0.22 * activeStrength);
+      this.breathWaveLevel = Math.max(0, this.breathWaveLevel - dt * 0.42 * activeStrength);
     } else {
       // holdOut
-      this.breathWaveLevel = Math.max(0, this.breathWaveLevel - dt * 0.08);
+      this.breathWaveLevel = Math.max(0, this.breathWaveLevel - dt * 0.14);
     }
 
     // Check auto-completion for measure mode

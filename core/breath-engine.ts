@@ -85,6 +85,10 @@ export interface BreathStateSnapshot {
   effectiveHoldIn: number;
   effectiveExhale: number;
   effectiveHoldOut: number;
+  /** Currently applied music volume multiplier in percent (12..100) */
+  appliedGainPercent: number;
+  /** Currently applied low-pass filter cutoff frequency in Hz (250..20000) */
+  appliedFilterHz: number;
 }
 
 export const BUILTIN_BREATH_PRESETS: BreathPreset[] = [
@@ -101,8 +105,8 @@ export const DEFAULT_BREATH_CONFIG: BreathConfig = {
   holdIn: 0,
   exhale: 5,
   holdOut: 0,
-  volumeDepth: 0.32,
-  filterDepth: 0.55,
+  volumeDepth: 0.44,
+  filterDepth: 0.65,
   cueMode: 'bowl',
   cueVolume: 0.35,
   secondTickEnabled: false,
@@ -268,9 +272,13 @@ export class BreathEngine {
   private lastTickSecond = -1;
   private tickIntervalId: number | null = null;
 
-  // External audio-guide envelope override
+  // External audio-guide / live mic envelope override
   private externalLevel: number | null = null;
   private externalMode: AudioGuideFollowMode = 'off';
+
+  // Current applied audio parameters for live UI feedback
+  private currentAppliedGain = 1.0;
+  private currentAppliedFilterHz = 20000;
 
   private onSnapshot?: (snapshot: BreathStateSnapshot) => void;
   private onPhaseChange?: (phase: BreathPhase, duration: number, cycleCount: number) => void;
@@ -331,7 +339,16 @@ export class BreathEngine {
         this.activePhaseDuration = updatedDur;
       }
       this.emitSnapshot(nowSec);
+    } else if (this.externalMode !== 'off' && this.externalLevel !== null) {
+      this.applyExternalModulation(this.externalLevel, this.externalMode);
     }
+  }
+
+  public getAppliedModulation(): { gainPercent: number; filterHz: number } {
+    return {
+      gainPercent: Math.round(this.currentAppliedGain * 100),
+      filterHz: Math.round(this.currentAppliedFilterHz),
+    };
   }
 
   /**
@@ -424,6 +441,8 @@ export class BreathEngine {
         effectiveHoldIn: this.config.holdIn,
         effectiveExhale: this.config.exhale,
         effectiveHoldOut: this.config.holdOut,
+        appliedGainPercent: Math.round(this.currentAppliedGain * 100),
+        appliedFilterHz: Math.round(this.currentAppliedFilterHz),
       };
     }
     const nowSec = performance.now() / 1000;
@@ -447,6 +466,8 @@ export class BreathEngine {
       effectiveHoldIn: eff.holdIn,
       effectiveExhale: eff.exhale,
       effectiveHoldOut: eff.holdOut,
+      appliedGainPercent: Math.round(this.currentAppliedGain * 100),
+      appliedFilterHz: Math.round(this.currentAppliedFilterHz),
     };
   }
 
@@ -605,25 +626,33 @@ export class BreathEngine {
       effectiveHoldIn: eff.holdIn,
       effectiveExhale: eff.exhale,
       effectiveHoldOut: eff.holdOut,
+      appliedGainPercent: Math.round(this.currentAppliedGain * 100),
+      appliedFilterHz: Math.round(this.currentAppliedFilterHz),
     });
   }
 
   private applyBreathModulation(level: number): void {
     const now = this.ctx.currentTime;
     const volDepth = this.config.volumeDepth;
-    // Swell between (1 - volDepth) on empty lungs up to 1.0 on full inhale
-    const targetGain = Math.max(0.2, 1 - volDepth * (1 - level));
-    this.modGainNode.gain.setTargetAtTime(targetGain, now, 0.08);
+    // Swell between (1 - volDepth * 1.12) on empty lungs up to 1.0 on full inhale
+    const targetGain = Math.max(0.12, 1 - volDepth * 1.12 * (1 - level));
+    this.currentAppliedGain = targetGain;
+    this.modGainNode.gain.setTargetAtTime(targetGain, now, 0.07);
 
     const filterDepth = this.config.filterDepth;
     if (filterDepth <= 0.01) {
-      this.modFilterNode.frequency.setTargetAtTime(20000, now, 0.12);
+      this.currentAppliedFilterHz = 20000;
+      this.modFilterNode.frequency.setTargetAtTime(20000, now, 0.1);
+      this.modFilterNode.Q.setTargetAtTime(0.65, now, 0.1);
     } else {
-      // Logarithmic sweep: feels natural to human ear
-      const minCutoff = 18000 * Math.pow(0.045, filterDepth); // at depth=1 -> ~810 Hz
+      // Sweeps smoothly into warm musical midrange (~770 Hz..19.5 kHz at 65%, down to ~256 Hz at 100%)
+      const minCutoff = 16000 * Math.pow(0.016, Math.pow(filterDepth, 0.72));
       const maxCutoff = 19500;
       const cutoff = minCutoff * Math.pow(maxCutoff / minCutoff, level);
-      this.modFilterNode.frequency.setTargetAtTime(cutoff, now, 0.09);
+      this.currentAppliedFilterHz = cutoff;
+      this.modFilterNode.frequency.setTargetAtTime(cutoff, now, 0.08);
+      const q = 0.68 + filterDepth * 0.65 * (1 - level * 0.35);
+      this.modFilterNode.Q.setTargetAtTime(q, now, 0.1);
     }
   }
 
@@ -631,26 +660,37 @@ export class BreathEngine {
     const now = this.ctx.currentTime;
     const clamped = Math.max(0, Math.min(1, envLevel));
     if (mode === 'wave') {
-      const volDepth = Math.max(0.25, this.config.volumeDepth);
-      const gain = Math.max(0.22, 1 - volDepth * (1 - clamped));
+      const volDepth = Math.max(0.3, this.config.volumeDepth);
+      const gain = Math.max(0.14, 1 - volDepth * 1.12 * (1 - clamped));
+      this.currentAppliedGain = gain;
       this.modGainNode.gain.setTargetAtTime(gain, now, 0.06);
 
-      const filterDepth = Math.max(0.3, this.config.filterDepth);
-      const minCutoff = 18000 * Math.pow(0.055, filterDepth);
+      const filterDepth = Math.max(0.45, this.config.filterDepth);
+      const minCutoff = 16000 * Math.pow(0.016, Math.pow(filterDepth, 0.72));
       const cutoff = minCutoff * Math.pow(19500 / minCutoff, clamped);
+      this.currentAppliedFilterHz = cutoff;
       this.modFilterNode.frequency.setTargetAtTime(cutoff, now, 0.07);
+      const q = 0.68 + filterDepth * 0.65 * (1 - clamped * 0.35);
+      this.modFilterNode.Q.setTargetAtTime(q, now, 0.09);
     } else if (mode === 'duck') {
       // Gently duck music underneath voice/dictaphone instructions
-      const duckGain = Math.max(0.28, 1 - clamped * 0.62);
+      const duckGain = Math.max(0.22, 1 - clamped * 0.68);
+      this.currentAppliedGain = duckGain;
       this.modGainNode.gain.setTargetAtTime(duckGain, now, 0.05);
-      this.modFilterNode.frequency.setTargetAtTime(19500 - clamped * 6500, now, 0.08);
+      const cutoff = Math.max(900, 19500 - clamped * 12000);
+      this.currentAppliedFilterHz = cutoff;
+      this.modFilterNode.frequency.setTargetAtTime(cutoff, now, 0.08);
+      this.modFilterNode.Q.setTargetAtTime(0.7, now, 0.09);
     }
   }
 
   private resetModulationNodes(timeConstant: number): void {
+    this.currentAppliedGain = 1.0;
+    this.currentAppliedFilterHz = 20000;
     const now = this.ctx.currentTime;
     this.modGainNode.gain.setTargetAtTime(1.0, now, timeConstant);
     this.modFilterNode.frequency.setTargetAtTime(20000, now, timeConstant);
+    this.modFilterNode.Q.setTargetAtTime(0.65, now, timeConstant);
   }
 
   private triggerPhaseCue(phase: BreathPhase): void {

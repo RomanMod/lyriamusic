@@ -1246,6 +1246,81 @@ export class BreathModal extends LitElement {
       line-height: 1.45;
     }
 
+    .live-params-card {
+      border: 1px solid rgba(45, 212, 191, 0.28);
+      border-radius: 14px;
+      padding: 14px;
+      background: rgba(45, 212, 191, 0.05);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .live-params-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .live-params-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .live-param-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      background: rgba(17, 19, 25, 0.7);
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 9px 11px;
+    }
+
+    .live-param-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 6px;
+    }
+
+    .live-param-label {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .live-param-val {
+      font-size: 14px;
+      font-weight: 700;
+      color: #f8fafc;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .live-param-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .live-param-bar {
+      width: 100%;
+      height: 5px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .live-param-fill {
+      height: 100%;
+      width: 100%;
+      transform-origin: left center;
+      background: linear-gradient(90deg, var(--accent-indigo), var(--accent-teal));
+      transition: transform 0.08s linear;
+    }
+
     @media (max-width: 520px) {
       .binaural-grid {
         grid-template-columns: repeat(2, 1fr);
@@ -1310,6 +1385,8 @@ export class BreathModal extends LitElement {
     effectiveHoldIn: 0,
     effectiveExhale: 5,
     effectiveHoldOut: 0,
+    appliedGainPercent: 100,
+    appliedFilterHz: 20000,
   };
   @property({ type: Array }) customPresets: BreathPreset[] = [];
   @property({ type: Number }) currentAppBpm = 120;
@@ -1383,6 +1460,11 @@ export class BreathModal extends LitElement {
     this.dispatchEvent(new CustomEvent('closed', { bubbles: true, composed: true }));
   }
 
+  private emitMinimize() {
+    this.focusMode = false;
+    this.dispatchEvent(new CustomEvent('breath-minimize', { bubbles: true, composed: true }));
+  }
+
   private emitConfig(partial: Partial<BreathConfig>) {
     const next: BreathConfig = { ...this.config, ...partial };
     this.dispatchEvent(
@@ -1432,6 +1514,11 @@ export class BreathModal extends LitElement {
   private formatCountdown(rem: number): string {
     if (rem >= 10) return String(Math.ceil(rem));
     return rem.toFixed(1);
+  }
+
+  private formatFreq(hz: number): string {
+    if (hz >= 1000) return `${(hz / 1000).toFixed(1)} кГц`;
+    return `${Math.round(hz)} Гц`;
   }
 
   private isPresetActive(p: BreathPreset): boolean {
@@ -1787,6 +1874,17 @@ export class BreathModal extends LitElement {
               `
             : ''}
         </div>
+        ${s.running
+          ? html`
+              <div class="orb-meta" style="font-size:12px;color:#2dd4bf;">
+                <span>Громкость: ${s.appliedGainPercent}%</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span>Фильтр: ${this.formatFreq(s.appliedFilterHz)}</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span>Темп: ${this.currentAppBpm} BPM</span>
+              </div>
+            `
+          : ''}
         ${this.config.rampEnabled && s.running
           ? html`
               <div class="ramp-bar-wrap">
@@ -2427,6 +2525,22 @@ export class BreathModal extends LitElement {
 
   private renderSoundTab(alignedBpm: number) {
     const c = this.config;
+    const s = this.snapshot;
+    const isModActive =
+      s.running ||
+      (this.micBreath.active && this.micBreath.mode === 'live') ||
+      (this.audioGuide.isPlaying && this.audioGuide.followMode !== 'off');
+    const minVolPct = Math.round(Math.max(0.12, 1 - c.volumeDepth * 1.12) * 100);
+    const minFilterHz =
+      c.filterDepth <= 0.01
+        ? 20000
+        : Math.round(16000 * Math.pow(0.016, Math.pow(c.filterDepth, 0.72)));
+    const gainRatio = Math.max(0.05, Math.min(1, s.appliedGainPercent / 100));
+    const filterRatio = Math.max(
+      0.04,
+      Math.min(1, Math.log(Math.max(200, s.appliedFilterHz) / 200) / Math.log(20000 / 200)),
+    );
+
     const cueModes: Array<{ id: BreathCueMode; label: string }> = [
       { id: 'none', label: 'Без звука' },
       { id: 'bowl', label: 'Чаша' },
@@ -2435,6 +2549,63 @@ export class BreathModal extends LitElement {
     ];
 
     return html`
+      <div class="live-params-card">
+        <div class="live-params-head">
+          <div>
+            <h4 class="section-title" style="color:#ccfbf1;">Что меняется в музыке сейчас</h4>
+            <div class="toggle-desc">
+              ${s.running
+                ? 'Активен таймер дыхания — параметры плавно дышат в такт фазам'
+                : this.micBreath.active && this.micBreath.mode === 'live'
+                  ? 'Активен микрофон Live — звук следует за вашим дыханием'
+                  : this.audioGuide.isPlaying && this.audioGuide.followMode !== 'off'
+                    ? 'Активен режим слежения за аудио-файлом'
+                    : 'Сейчас на паузе — нажмите «Запустить», чтобы услышать волну'}
+            </div>
+          </div>
+          <button
+            class="secondary-btn ${s.running ? 'stop' : 'accent'}"
+            style="min-height:36px;padding:0 12px;font-size:12.5px;"
+            @click=${this.emitToggleRun}>
+            ${s.running ? 'Пауза' : 'Проверить волну'}
+          </button>
+        </div>
+
+        <div class="live-params-grid">
+          <div class="live-param-item">
+            <div class="live-param-top">
+              <span class="live-param-label">Громкость волны</span>
+              <span class="live-param-val">${s.appliedGainPercent}%</span>
+            </div>
+            <div class="live-param-bar">
+              <div class="live-param-fill" style="transform: scaleX(${gainRatio.toFixed(3)})"></div>
+            </div>
+            <span class="live-param-sub">Диапазон: ${minVolPct}% → 100%</span>
+          </div>
+
+          <div class="live-param-item">
+            <div class="live-param-top">
+              <span class="live-param-label">Срез ВЧ (фильтр)</span>
+              <span class="live-param-val">${this.formatFreq(s.appliedFilterHz)}</span>
+            </div>
+            <div class="live-param-bar">
+              <div class="live-param-fill" style="transform: scaleX(${filterRatio.toFixed(3)})"></div>
+            </div>
+            <span class="live-param-sub">
+              ${c.filterDepth <= 0.01 ? 'Фильтр отключён' : `Диапазон: ${this.formatFreq(minFilterHz)} → 19.5 кГц`}
+            </span>
+          </div>
+        </div>
+
+        <div class="toggle-desc" style="color:#cbd5e1;">
+          ${isModActive ? 'Активно: ' : 'При старте применится: '}
+          темп <strong>${c.autoSyncBpm ? `${alignedBpm} BPM` : `${this.currentAppBpm} BPM (ручной)`}</strong>
+          · подсказки: <strong>${cueModes.find((m) => m.id === c.cueMode)?.label}</strong>
+          ${c.lyriaPhaseModulation ? ' · яркость Lyria' : ''}
+          ${c.binauralEnabled ? ` · бинауральный фон (${c.binauralBeatHz.toFixed(1)} Гц)` : ''}
+        </div>
+      </div>
+
       <div class="section">
         <div class="section-head">
           <h4 class="section-title">Как музыка «дышит» в ритме</h4>
@@ -2456,7 +2627,9 @@ export class BreathModal extends LitElement {
                 @input=${(e: Event) =>
                   this.emitConfig({ volumeDepth: Number((e.target as HTMLInputElement).value) })} />
             </div>
-            <span class="toggle-desc">На вдохе музыка мягко нарастает, на выдохе — плавно отступает.</span>
+            <span class="toggle-desc">
+              Меняет общую громкость музыки от ${minVolPct}% на выдохе до 100% на вдохе.
+            </span>
           </div>
 
           <div class="phase-row">
@@ -2475,7 +2648,9 @@ export class BreathModal extends LitElement {
                 @input=${(e: Event) =>
                   this.emitConfig({ filterDepth: Number((e.target as HTMLInputElement).value) })} />
             </div>
-            <span class="toggle-desc">На вдохе открываются верхние частоты, на выдохе звук становится теплее и глубже.</span>
+            <span class="toggle-desc">
+              Плавно сдвигает Low-Pass фильтр от ${this.formatFreq(minFilterHz)} (тёплый выдох) до 19.5 кГц (открытый вдох).
+            </span>
           </div>
         </div>
 
@@ -2754,7 +2929,11 @@ export class BreathModal extends LitElement {
 
                 <div class="meter-label-row" style="margin-top:4px;">
                   <span>Волна музыки</span>
-                  <span>${Math.round(m.breathWaveLevel * 100)}%</span>
+                  <span>
+                    ${m.mode === 'live'
+                      ? `${Math.round(m.breathWaveLevel * 100)}% · ${this.snapshot.appliedGainPercent}% · ${this.formatFreq(this.snapshot.appliedFilterHz)}`
+                      : `${Math.round(m.breathWaveLevel * 100)}%`}
+                  </span>
                 </div>
                 <div class="ramp-track" style="height:6px;">
                   <div
@@ -3062,6 +3241,12 @@ export class BreathModal extends LitElement {
           <div class="modal-header">
             <h3 id="breath-modal-title" class="modal-title">Ритм дыхания и медитация</h3>
             <div class="header-actions">
+              <button
+                class="icon-action-btn"
+                title="Свернуть окно в компактную панель, чтобы управлять музыкой"
+                @click=${this.emitMinimize}>
+                Свернуть
+              </button>
               <button
                 class="icon-action-btn"
                 title="Тёмный экран фокуса для медитации"

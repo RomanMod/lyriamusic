@@ -649,6 +649,122 @@ class PromptDj extends LitElement {
       border-color: rgba(56, 189, 248, 0.55);
       color: #bae6fd;
     }
+    .breath-mini-dock {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      width: min(740px, calc(100% - 16px));
+      padding: 8px 12px;
+      margin: 0.4vmin 0;
+      border-radius: 14px;
+      background: rgba(17, 19, 25, 0.9);
+      border: 1px solid rgba(45, 212, 191, 0.36);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+      backdrop-filter: blur(10px);
+      color: #f1f5f9;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      z-index: 25;
+      font-variant-numeric: tabular-nums;
+    }
+    .breath-mini-dock.phase-exhale {
+      border-color: rgba(129, 140, 248, 0.45);
+    }
+    .breath-mini-dock.phase-holdIn,
+    .breath-mini-dock.phase-holdOut {
+      border-color: rgba(245, 158, 11, 0.42);
+    }
+    .breath-mini-dock.mic-live {
+      border-color: rgba(56, 189, 248, 0.48);
+    }
+    .breath-mini-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+    .breath-mini-orb {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: radial-gradient(circle, rgba(45, 212, 191, 0.95), rgba(45, 212, 191, 0.25));
+      border: 1.5px solid #2dd4bf;
+      transition: transform 0.08s linear, background-color 0.2s ease, border-color 0.2s ease;
+    }
+    .breath-mini-dock.phase-exhale .breath-mini-orb {
+      background: radial-gradient(circle, rgba(129, 140, 248, 0.95), rgba(129, 140, 248, 0.25));
+      border-color: #818cf8;
+    }
+    .breath-mini-dock.phase-holdIn .breath-mini-orb,
+    .breath-mini-dock.phase-holdOut .breath-mini-orb {
+      background: radial-gradient(circle, rgba(245, 158, 11, 0.95), rgba(245, 158, 11, 0.25));
+      border-color: #f59e0b;
+    }
+    .breath-mini-dock.mic-live .breath-mini-orb {
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.95), rgba(56, 189, 248, 0.25));
+      border-color: #38bdf8;
+    }
+    .breath-mini-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .breath-mini-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #f8fafc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .breath-mini-meta {
+      font-size: 11.5px;
+      color: #94a3b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .breath-mini-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .breath-mini-btn {
+      min-height: 32px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.08);
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .breath-mini-btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    .breath-mini-btn.primary {
+      background: rgba(45, 212, 191, 0.2);
+      border-color: rgba(45, 212, 191, 0.5);
+      color: #ccfbf1;
+    }
+    .breath-mini-btn.primary.stop {
+      background: rgba(248, 113, 113, 0.18);
+      border-color: rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+    }
+    .breath-mini-btn.close {
+      padding: 0 8px;
+      color: #94a3b8;
+    }
   `;
 
   @property({
@@ -657,7 +773,7 @@ class PromptDj extends LitElement {
   })
   private prompts: Map<string, Prompt>;
   private nextPromptId: number; // Monotonically increasing ID for new prompts
-  private session!: ClientLiveMusicSession; // Assume it will be initialized in firstUpdated
+  private session: ClientLiveMusicSession | null = null;
   private readonly sampleRate = 48000;
   private audioContext = new (window.AudioContext || (window as any).webkitAudioContext)(
     {sampleRate: this.sampleRate},
@@ -770,6 +886,7 @@ class PromptDj extends LitElement {
 
   // Breathing Meditation Rhythm & Custom Audio Rhythm Guide
   @state() private isBreathModalOpen = false;
+  @state() private isBreathMinimized = false;
   @state() private breathConfig: BreathConfig = loadStoredBreathConfig();
   @state() private customBreathPresets: BreathPreset[] = loadCustomBreathPresets();
   @state() private breathSnapshot: BreathStateSnapshot = {
@@ -788,6 +905,8 @@ class PromptDj extends LitElement {
     effectiveHoldIn: 0,
     effectiveExhale: 5,
     effectiveHoldOut: 0,
+    appliedGainPercent: 100,
+    appliedFilterHz: 20000,
   };
   private breathFilterNode!: BiquadFilterNode;
   private breathGainNode!: GainNode;
@@ -1220,7 +1339,7 @@ class PromptDj extends LitElement {
         artist: 'PromptDJ • Gemini Lyria AI',
         album: `${this.currentBpm} BPM • Live Stream`,
         artwork: [
-          { src: '/music-cover.svg', sizes: '512x512', type: 'image/svg+xml' },
+          { src: `${(import.meta as any).env?.BASE_URL || '/'}music-cover.svg`, sizes: '512x512', type: 'image/svg+xml' },
         ],
       });
 
@@ -2061,13 +2180,32 @@ class PromptDj extends LitElement {
 
   private _stripUiEffects(config: AppLiveMusicGenerationConfig): LiveMusicGenerationConfig {
     const musicGenConfig: LiveMusicGenerationConfig = {};
-    if (typeof config.temperature === 'number') musicGenConfig.temperature = config.temperature;
-    if (typeof config.topK === 'number') musicGenConfig.topK = config.topK;
-    if (typeof config.seed === 'number') musicGenConfig.seed = config.seed;
-    if (typeof config.guidance === 'number') musicGenConfig.guidance = config.guidance;
-    if (typeof config.bpm === 'number') musicGenConfig.bpm = config.bpm;
-    if (typeof config.density === 'number') musicGenConfig.density = config.density;
-    if (typeof config.brightness === 'number') musicGenConfig.brightness = config.brightness;
+    const clamp = (val: unknown, min: number, max: number): number | undefined => {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+      return Math.min(max, Math.max(min, val));
+    };
+
+    const temperature = clamp(config.temperature, 0, 3);
+    if (temperature !== undefined) musicGenConfig.temperature = temperature;
+
+    const topK = clamp(config.topK, 1, 1000);
+    if (topK !== undefined) musicGenConfig.topK = Math.round(topK);
+
+    const seed = clamp(config.seed, 0, 2_147_483_647);
+    if (seed !== undefined) musicGenConfig.seed = Math.round(seed);
+
+    const guidance = clamp(config.guidance, 0, 6);
+    if (guidance !== undefined) musicGenConfig.guidance = guidance;
+
+    const bpm = clamp(config.bpm, 60, 200);
+    if (bpm !== undefined) musicGenConfig.bpm = Math.round(bpm);
+
+    const density = clamp(config.density, 0, 1);
+    if (density !== undefined) musicGenConfig.density = density;
+
+    const brightness = clamp(config.brightness, 0, 1);
+    if (brightness !== undefined) musicGenConfig.brightness = brightness;
+
     if (config.scale) musicGenConfig.scale = config.scale;
     if (typeof config.muteBass === 'boolean') musicGenConfig.muteBass = config.muteBass;
     if (typeof config.muteDrums === 'boolean') musicGenConfig.muteDrums = config.muteDrums;
@@ -2504,10 +2642,15 @@ class PromptDj extends LitElement {
       if (!isSessionActive || this.connectionError) {
         try {
           this.connectionError = false;
+          try {
+            this.session?.close();
+          } catch {}
+          this.session = null;
           await this.connectToSession();
           await this.setSessionPrompts();
         } catch (err: any) {
           djLog('error', 'Connection failed in handlePlayPause:', err);
+          this.session = null;
           this.connectionError = true;
           this.toastMessage?.show(err?.message ? `Ошибка подключения: ${err.message}` : 'Ошибка подключения. Откройте Инфо для просмотра логов.');
           return;
@@ -3823,7 +3966,7 @@ class PromptDj extends LitElement {
         onSnapshot: (snap) => {
           const nowMs = performance.now();
           const phaseChanged = snap.phase !== this.lastBreathUiPhase;
-          const minInterval = this.isBreathModalOpen ? 45 : 220;
+          const minInterval = (this.isBreathModalOpen || this.isBreathMinimized) ? 45 : 220;
           if (!snap.running || phaseChanged || nowMs - this.lastBreathUiRenderMs >= minInterval) {
             this.lastBreathUiRenderMs = nowMs;
             this.lastBreathUiPhase = snap.phase;
@@ -3849,7 +3992,7 @@ class PromptDj extends LitElement {
 
         const nowMs = performance.now();
         const phaseChanged = snap.phase !== this.lastMicPhase;
-        const minInterval = this.isBreathModalOpen ? 50 : 220;
+        const minInterval = (this.isBreathModalOpen || this.isBreathMinimized) ? 50 : 220;
         if (
           !snap.active ||
           phaseChanged ||
@@ -3859,6 +4002,7 @@ class PromptDj extends LitElement {
           this.lastMicUiRenderMs = nowMs;
           this.lastMicPhase = snap.phase;
           this.micBreathState = snap;
+          this.syncBreathAppliedTelemetry();
         }
       },
       onMeasureComplete: (result) => {
@@ -3907,13 +4051,42 @@ class PromptDj extends LitElement {
     });
   }
 
+  private syncBreathAppliedTelemetry() {
+    if (!this.breathEngine || this.breathSnapshot.running) return;
+    const mod = this.breathEngine.getAppliedModulation();
+    if (
+      this.breathSnapshot.appliedGainPercent !== mod.gainPercent ||
+      this.breathSnapshot.appliedFilterHz !== mod.filterHz
+    ) {
+      this.breathSnapshot = {
+        ...this.breathSnapshot,
+        appliedGainPercent: mod.gainPercent,
+        appliedFilterHz: mod.filterHz,
+      };
+    }
+  }
+
   private openBreathModal() {
+    this.isBreathMinimized = false;
     this.isBreathModalOpen = true;
     this.breathMicDetector?.refreshDevices().then(() => {
       if (this.breathMicDetector) {
         this.micBreathState = this.breathMicDetector.getSnapshot();
       }
     }).catch(() => {});
+  }
+
+  private minimizeBreathModal() {
+    this.isBreathModalOpen = false;
+    this.isBreathMinimized = true;
+  }
+
+  private dismissBreathMiniDock() {
+    this.isBreathMinimized = false;
+  }
+
+  private formatBreathFreq(hz: number): string {
+    return hz >= 1000 ? `${(hz / 1000).toFixed(1)} кГц` : `${Math.round(hz)} Гц`;
   }
 
   private async _handleBreathPhaseChange(phase: BreathPhase, duration: number) {
@@ -4022,6 +4195,7 @@ class PromptDj extends LitElement {
     }
     if (!this.audioGuideState.isPlaying || this.audioGuideState.followMode === 'off') {
       this.breathEngine?.setExternalEnvelope('off', null);
+      this.syncBreathAppliedTelemetry();
     }
     this.toastMessage.show('Контроль дыхания по микрофону остановлен');
   }
@@ -4652,12 +4826,13 @@ class PromptDj extends LitElement {
       }
     }
 
-    // Re-render waveform playhead smoothly when modal is open, or lightly for badge when closed
-    if (this.isBreathModalOpen || Math.floor(currentTime) !== Math.floor(this.audioGuideState.currentTime)) {
+    // Re-render waveform playhead smoothly when modal or mini-dock is open, or lightly for badge when closed
+    if (this.isBreathModalOpen || this.isBreathMinimized || Math.floor(currentTime) !== Math.floor(this.audioGuideState.currentTime)) {
       this.audioGuideState = {
         ...this.audioGuideState,
         currentTime,
       };
+      this.syncBreathAppliedTelemetry();
     }
   }
 
@@ -4780,6 +4955,7 @@ class PromptDj extends LitElement {
           <add-random-prompt-button @click=${this.handleAddRandomPrompt} title="Add Random Prompt"></add-random-prompt-button>
         </div>
       </div>
+      ${this.isBreathMinimized ? this.renderBreathMiniDock() : ''}
       <div id="middle-controls">
         <div class="playback-container">
           <play-pause-button
@@ -4850,7 +5026,7 @@ class PromptDj extends LitElement {
               <span class="sleep-time">${this.formatSleepTimer(this.sleepTimerRemainingSeconds)}</span>
             </div>
           ` : ''}
-          ${this.breathSnapshot.running || this.audioGuideState.isPlaying || this.micBreathState.active ? html`
+          ${!this.isBreathMinimized && (this.breathSnapshot.running || this.audioGuideState.isPlaying || this.micBreathState.active) ? html`
             <button
               class="breath-live-btn ${this.micBreathState.active ? 'mic-live' : this.breathSnapshot.running ? `phase-${this.breathSnapshot.phase}` : ''}"
               @click=${() => this.openBreathModal()}
@@ -4941,6 +5117,7 @@ class PromptDj extends LitElement {
         .audioGuide=${this.audioGuideState}
         .micBreath=${this.micBreathState}
         @closed=${() => (this.isBreathModalOpen = false)}
+        @breath-minimize=${this.minimizeBreathModal}
         @breath-config-changed=${this.handleBreathConfigChanged}
         @breath-toggle=${this.handleBreathToggle}
         @breath-sync-bpm=${(e: CustomEvent<{ bpm: number }>) => this._applyBreathBpm(e.detail.bpm, true)}
@@ -4963,6 +5140,72 @@ class PromptDj extends LitElement {
         @audio-guide-record-download=${this.handleAudioGuideRecordDownload}
       ></breath-modal>
       `;
+  }
+
+  private renderBreathMiniDock() {
+    const s = this.breathSnapshot;
+    const m = this.micBreathState;
+    const orbScale = m.active
+      ? 0.72 + m.breathWaveLevel * 0.45
+      : s.running
+        ? 0.72 + s.level * 0.45
+        : 0.85;
+    const dockClass = m.active
+      ? 'mic-live'
+      : s.running
+        ? `phase-${s.phase}`
+        : '';
+
+    const statusText = m.active
+      ? m.calibrating
+        ? `Микрофон · калибровка (${Math.ceil(m.calibrationRemainingSec)} с)`
+        : m.mode === 'measure'
+          ? `Замер ритма · ${Math.ceil(m.measureRemainingSec)} с (циклов: ${m.detectedCycles})`
+          : `Микрофон Live · ${m.phaseLabel} (циклов: ${m.detectedCycles})`
+      : s.running
+        ? `${s.phaseLabel} · ${s.phaseRemaining >= 10 ? Math.ceil(s.phaseRemaining) : s.phaseRemaining.toFixed(1)} с · Круг ${s.cycleCount + 1}`
+        : `Медитация на паузе · ${this.breathConfig.inhale}·${this.breathConfig.exhale} с`;
+
+    return html`
+      <div class="breath-mini-dock ${dockClass}" role="region" aria-label="Свёрнутое окно медитации">
+        <div class="breath-mini-left">
+          <div class="breath-mini-orb" style="transform: scale(${orbScale.toFixed(3)})"></div>
+          <div class="breath-mini-info">
+            <div class="breath-mini-title">${statusText}</div>
+            <div class="breath-mini-meta">
+              Громкость: ${s.appliedGainPercent}% · Фильтр: ${this.formatBreathFreq(s.appliedFilterHz)} · Темп: ${this.currentBpm} BPM
+            </div>
+          </div>
+        </div>
+        <div class="breath-mini-actions">
+          ${m.active
+            ? html`
+                <button class="breath-mini-btn primary stop" @click=${this.handleBreathMicStop}>
+                  Стоп микр.
+                </button>
+              `
+            : html`
+                <button
+                  class="breath-mini-btn primary ${s.running ? 'stop' : ''}"
+                  @click=${this.handleBreathToggle}>
+                  ${s.running ? 'Стоп' : 'Старт'}
+                </button>
+              `}
+          <button
+            class="breath-mini-btn"
+            @click=${this.openBreathModal}
+            title="Развернуть окно медитации">
+            Развернуть
+          </button>
+          <button
+            class="breath-mini-btn close"
+            @click=${this.dismissBreathMiniDock}
+            title="Скрыть мини-панель">
+            ✕
+          </button>
+        </div>
+      </div>
+    `;
   }
 
   private renderPrompts() {

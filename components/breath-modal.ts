@@ -21,6 +21,10 @@ import {
   computeAlignedBreathBpm,
   type AnalyzedAudioRhythm,
 } from '../core/breath-audio-analyzer';
+import {
+  createInitialBreathMicSnapshot,
+  type BreathMicSnapshot,
+} from '../core/breath-mic-detector';
 
 export interface AudioGuideUiState {
   fileName: string | null;
@@ -41,7 +45,7 @@ export interface AudioGuideUiState {
   canDownloadRecording: boolean;
 }
 
-type ModalTab = 'rhythm' | 'audio' | 'sound';
+type ModalTab = 'rhythm' | 'mic' | 'audio' | 'sound';
 
 const PHASE_ACCENT: Record<BreathPhase, { main: string; glow: string; hint: string }> = {
   inhale: { main: '#2dd4bf', glow: 'rgba(45, 212, 191, 0.28)', hint: 'Медленно наполняйте лёгкие' },
@@ -213,6 +217,10 @@ export class BreathModal extends LitElement {
     }
 
     .segmented.cols-4 {
+      grid-template-columns: repeat(4, 1fr);
+    }
+
+    .segmented.top-tabs {
       grid-template-columns: repeat(4, 1fr);
     }
 
@@ -1129,11 +1137,121 @@ export class BreathModal extends LitElement {
       gap: 8px;
     }
 
+    /* Microphone Breath Tracking Tab */
+    .mode-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .mode-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .mode-card.active {
+      border-color: rgba(45, 212, 191, 0.55);
+      background: rgba(45, 212, 191, 0.06);
+    }
+
+    .mode-title {
+      font-size: 14.5px;
+      font-weight: 650;
+      color: var(--text-primary);
+      margin: 0 0 4px 0;
+    }
+
+    .mode-desc {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      margin: 0;
+    }
+
+    .mic-live-card {
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 14px;
+      padding: 16px;
+      background: rgba(56, 189, 248, 0.06);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .mic-live-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .mic-phase-title {
+      font-size: 22px;
+      font-weight: 700;
+      color: #f8fafc;
+      line-height: 1.15;
+    }
+
+    .mic-phase-meta {
+      font-size: 13px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .meter-pair {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .meter-label-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .select-input {
+      width: 100%;
+      min-height: 44px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      padding: 0 12px;
+      font-size: 13.5px;
+      cursor: pointer;
+    }
+
+    .select-input:focus {
+      outline: none;
+      border-color: var(--accent-teal);
+    }
+
+    .note-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: rgba(255, 255, 255, 0.03);
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
     @media (max-width: 520px) {
       .binaural-grid {
         grid-template-columns: repeat(2, 1fr);
       }
-      .target-grid {
+      .target-grid,
+      .mode-grid {
         grid-template-columns: 1fr;
       }
     }
@@ -1157,6 +1275,10 @@ export class BreathModal extends LitElement {
       }
       .segmented.cols-4 {
         grid-template-columns: repeat(2, 1fr);
+      }
+      .seg-btn {
+        padding: 8px 6px;
+        font-size: 12.5px;
       }
     }
 
@@ -1209,6 +1331,7 @@ export class BreathModal extends LitElement {
     recordingLevel: 0,
     canDownloadRecording: false,
   };
+  @property({ type: Object }) micBreath: BreathMicSnapshot = createInitialBreathMicSnapshot();
 
   @state() private activeTab: ModalTab = 'rhythm';
   @state() private isDragOver = false;
@@ -2585,6 +2708,334 @@ export class BreathModal extends LitElement {
     `;
   }
 
+  private renderMicTab() {
+    const m = this.micBreath;
+    const hasMeasured =
+      m.measuredInhaleSec !== null && m.measuredExhaleSec !== null;
+
+    return html`
+      ${m.error ? html`<div class="error-banner">${m.error}</div>` : ''}
+
+      ${m.active
+        ? html`
+            <div class="mic-live-card">
+              <div class="mic-live-top">
+                <div>
+                  <div class="mic-phase-title">
+                    ${m.phaseLabel}
+                  </div>
+                  <div class="toggle-desc" style="margin-top:3px;">
+                    ${m.mode === 'measure'
+                      ? m.calibrating
+                        ? `Калибруем тишину (${Math.ceil(m.calibrationRemainingSec)} с)…`
+                        : 'Спокойно дышите — измеряем ваш естественный ритм'
+                      : m.calibrating
+                        ? `Калибруем фон комнаты (${Math.ceil(m.calibrationRemainingSec)} с)…`
+                        : 'Музыка подстраивается под ваше дыхание в реальном времени'}
+                  </div>
+                </div>
+                <div class="mic-phase-meta">
+                  ${m.mode === 'measure'
+                    ? `${Math.ceil(m.measureRemainingSec)} с · циклов: ${m.detectedCycles}`
+                    : `циклов: ${m.detectedCycles}`}
+                </div>
+              </div>
+
+              <div class="meter-pair">
+                <div class="meter-label-row">
+                  <span>Сигнал дыхания</span>
+                  <span>${Math.round(m.signalLevel * 100)}%</span>
+                </div>
+                <div class="record-meter-track" style="max-width:none;">
+                  <div
+                    class="record-meter-fill"
+                    style="transform: scaleX(${Math.max(0.02, m.signalLevel).toFixed(3)})"></div>
+                </div>
+
+                <div class="meter-label-row" style="margin-top:4px;">
+                  <span>Волна музыки</span>
+                  <span>${Math.round(m.breathWaveLevel * 100)}%</span>
+                </div>
+                <div class="ramp-track" style="height:6px;">
+                  <div
+                    class="ramp-fill"
+                    style="transform: scaleX(${Math.max(0.03, m.breathWaveLevel).toFixed(3)})"></div>
+                </div>
+              </div>
+
+              ${hasMeasured
+                ? html`
+                    <div class="toggle-desc" style="color:#cbd5e1;font-variant-numeric:tabular-nums;">
+                      Средний ритм: <strong>${this.formatSec(m.measuredInhaleSec!)} вдох</strong> ·
+                      <strong>${this.formatSec(m.measuredExhaleSec!)} выдох</strong>
+                      ${m.measuredPauseSec && m.measuredPauseSec >= 1.5
+                        ? ` · пауза ~${this.formatSec(m.measuredPauseSec)}`
+                        : ''}
+                    </div>
+                  `
+                : html`
+                    <div class="toggle-desc">
+                      Сделайте пару вдохов и выдохов — или нажмите кнопку ниже, чтобы сразу задать фазу.
+                    </div>
+                  `}
+
+              <div class="audio-transport">
+                <button
+                  class="secondary-btn accent flex-1"
+                  @click=${() =>
+                    this.dispatchEvent(
+                      new CustomEvent('breath-mic-mark', {
+                        detail: { phase: 'inhale' },
+                        bubbles: true,
+                        composed: true,
+                      }),
+                    )}>
+                  Сейчас вдох
+                </button>
+                <button
+                  class="secondary-btn flex-1"
+                  @click=${() =>
+                    this.dispatchEvent(
+                      new CustomEvent('breath-mic-mark', {
+                        detail: { phase: 'exhale' },
+                        bubbles: true,
+                        composed: true,
+                      }),
+                    )}>
+                  Сейчас выдох
+                </button>
+                <button
+                  class="secondary-btn"
+                  title="Заново измерить фоновый шум за 2 секунды"
+                  @click=${() =>
+                    this.dispatchEvent(
+                      new CustomEvent('breath-mic-recalibrate', { bubbles: true, composed: true }),
+                    )}>
+                  Калибровать шум
+                </button>
+              </div>
+
+              <div class="audio-transport">
+                ${m.mode === 'measure'
+                  ? html`
+                      <button
+                        class="primary-btn flex-1"
+                        @click=${() =>
+                          this.dispatchEvent(
+                            new CustomEvent('breath-mic-finish-measure', {
+                              bubbles: true,
+                              composed: true,
+                            }),
+                          )}>
+                        Применить ритм и выключить микрофон
+                      </button>
+                    `
+                  : html`
+                      <button
+                        class="primary-btn stop flex-1"
+                        @click=${() =>
+                          this.dispatchEvent(
+                            new CustomEvent('breath-mic-stop', { bubbles: true, composed: true }),
+                          )}>
+                        Остановить микрофон
+                      </button>
+                    `}
+              </div>
+            </div>
+          `
+        : html`
+            <div class="mode-grid">
+              <div class="mode-card">
+                <div>
+                  <h4 class="mode-title">1. Автозамер (30–60 с)</h4>
+                  <p class="mode-desc">
+                    Измеряет ваш реальный ритм, переносит его в таймер и <strong>выключает микрофон</strong> — музыка и бинауральный фон остаются в чистом стерео.
+                  </p>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                  <div class="quick-row">
+                    ${[30, 45, 60].map(
+                      (sec) => html`
+                        <button
+                          class="quick-btn ${m.measureDurationSec === sec ? 'active' : ''}"
+                          @click=${() =>
+                            this.dispatchEvent(
+                              new CustomEvent('breath-mic-settings', {
+                                detail: { measureDurationSec: sec },
+                                bubbles: true,
+                                composed: true,
+                              }),
+                            )}>
+                          ${sec} с
+                        </button>
+                      `,
+                    )}
+                  </div>
+                  <button
+                    class="primary-btn"
+                    @click=${() =>
+                      this.dispatchEvent(
+                        new CustomEvent('breath-mic-start', {
+                          detail: { mode: 'measure' },
+                          bubbles: true,
+                          composed: true,
+                        }),
+                      )}>
+                    Замерить (${m.measureDurationSec} с)
+                  </button>
+                </div>
+              </div>
+
+              <div class="mode-card">
+                <div>
+                  <h4 class="mode-title">2. Непрерывный контроль</h4>
+                  <p class="mode-desc">
+                    Микрофон слушает постоянно: музыка плавно дышит под каждый ваш вдох и выдох в реальном времени. Лучше для проводных наушников и тихой комнаты.
+                  </p>
+                </div>
+                <button
+                  class="secondary-btn accent"
+                  style="min-height:48px;font-size:14px;"
+                  @click=${() =>
+                    this.dispatchEvent(
+                      new CustomEvent('breath-mic-start', {
+                        detail: { mode: 'live' },
+                        bubbles: true,
+                        composed: true,
+                      }),
+                    )}>
+                  Включить постоянный контроль
+                </button>
+              </div>
+            </div>
+
+            ${hasMeasured
+              ? html`
+                  <div class="analysis-row">
+                    <div class="analysis-stats">
+                      <div class="analysis-main">
+                        Последний замер: ${this.formatSec(m.measuredInhaleSec!)} вдох · ${this.formatSec(m.measuredExhaleSec!)} выдох
+                      </div>
+                      <div class="analysis-hint">
+                        Обработано циклов: ${m.detectedCycles}
+                      </div>
+                    </div>
+                    <button
+                      class="secondary-btn accent"
+                      @click=${() => {
+                        this.emitConfig({
+                          inhale: m.measuredInhaleSec!,
+                          holdIn: 0,
+                          exhale: m.measuredExhaleSec!,
+                          holdOut:
+                            m.measuredPauseSec && m.measuredPauseSec >= 1.5
+                              ? m.measuredPauseSec
+                              : 0,
+                        });
+                        this.activeTab = 'rhythm';
+                      }}>
+                      Перенести в таймер
+                    </button>
+                  </div>
+                `
+              : ''}
+          `}
+
+      <div class="section">
+        <div class="section-head">
+          <h4 class="section-title">Настройки микрофона</h4>
+        </div>
+
+        ${m.devices.length > 0
+          ? html`
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <label class="toggle-label" for="breath-mic-device">Источник микрофона</label>
+                <select
+                  id="breath-mic-device"
+                  class="select-input"
+                  .value=${m.selectedDeviceId}
+                  @change=${(e: Event) =>
+                    this.dispatchEvent(
+                      new CustomEvent('breath-mic-settings', {
+                        detail: { selectedDeviceId: (e.target as HTMLSelectElement).value },
+                        bubbles: true,
+                        composed: true,
+                      }),
+                    )}>
+                  <option value="">По умолчанию</option>
+                  ${m.devices.map(
+                    (d) => html`
+                      <option value="${d.deviceId}" ?selected=${m.selectedDeviceId === d.deviceId}>
+                        ${d.label}
+                      </option>
+                    `,
+                  )}
+                </select>
+                <span class="toggle-desc">
+                  Если используете Bluetooth-наушники, выберите встроенный микрофон телефона или ПК, чтобы музыка оставалась в стерео.
+                </span>
+              </div>
+            `
+          : ''}
+
+        <div class="phase-list">
+          <div class="phase-row" style="border-bottom:none;">
+            <div class="phase-top">
+              <span class="phase-name">Чувствительность к дыханию</span>
+              <span class="phase-value" style="color:#2dd4bf">${m.sensitivity.toFixed(1)}×</span>
+            </div>
+            <div class="phase-controls">
+              <input
+                type="range"
+                min="0.4"
+                max="2.2"
+                step="0.1"
+                .value=${String(m.sensitivity)}
+                @input=${(e: Event) =>
+                  this.dispatchEvent(
+                    new CustomEvent('breath-mic-settings', {
+                      detail: { sensitivity: Number((e.target as HTMLInputElement).value) },
+                      bubbles: true,
+                      composed: true,
+                    }),
+                  )} />
+            </div>
+            <span class="toggle-desc">
+              Увеличьте для тихого носового дыхания; уменьшите, если реагирует на фон комнаты.
+            </span>
+          </div>
+        </div>
+
+        <label class="toggle-row" style="border-bottom:none;">
+          <span class="toggle-copy">
+            <span class="toggle-label">Слушаю через динамики (эхоподавление)</span>
+            <span class="toggle-desc">
+              Отключайте в наушниках, чтобы браузер не заглушал тихое дыхание; включайте, если музыка играет из динамика
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              .checked=${m.speakerEchoMode}
+              @change=${(e: Event) =>
+                this.dispatchEvent(
+                  new CustomEvent('breath-mic-settings', {
+                    detail: { speakerEchoMode: (e.target as HTMLInputElement).checked },
+                    bubbles: true,
+                    composed: true,
+                  }),
+                )} />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+      </div>
+
+      <div class="note-box">
+        Весь анализ дыхания происходит локально на устройстве — звук с микрофона никуда не отправляется.
+      </div>
+    `;
+  }
+
   override render() {
     const classes = classMap({ 'modal-overlay': true, active: this.active });
     const activeInhale = this.snapshot.running ? this.snapshot.effectiveInhale : this.config.inhale;
@@ -2625,27 +3076,34 @@ export class BreathModal extends LitElement {
           </div>
 
           <div class="tabs-bar">
-            <div class="segmented" role="tablist">
+            <div class="segmented top-tabs" role="tablist">
               <button
                 role="tab"
                 aria-selected=${this.activeTab === 'rhythm'}
                 class="seg-btn ${this.activeTab === 'rhythm' ? 'active' : ''}"
                 @click=${() => (this.activeTab = 'rhythm')}>
-                Ритм дыхания
+                Ритм
+              </button>
+              <button
+                role="tab"
+                aria-selected=${this.activeTab === 'mic'}
+                class="seg-btn ${this.activeTab === 'mic' ? 'active' : ''}"
+                @click=${() => (this.activeTab = 'mic')}>
+                Микрофон
               </button>
               <button
                 role="tab"
                 aria-selected=${this.activeTab === 'audio'}
                 class="seg-btn ${this.activeTab === 'audio' ? 'active' : ''}"
                 @click=${() => (this.activeTab = 'audio')}>
-                Свой аудио-ритм
+                Свой файл
               </button>
               <button
                 role="tab"
                 aria-selected=${this.activeTab === 'sound'}
                 class="seg-btn ${this.activeTab === 'sound' ? 'active' : ''}"
                 @click=${() => (this.activeTab = 'sound')}>
-                Звук и музыка
+                Звук
               </button>
             </div>
           </div>
@@ -2653,9 +3111,11 @@ export class BreathModal extends LitElement {
           <div class="modal-body">
             ${this.activeTab === 'rhythm'
               ? this.renderRhythmTab(alignedBpm, cycleTotal)
-              : this.activeTab === 'audio'
-                ? this.renderAudioTab()
-                : this.renderSoundTab(alignedBpm)}
+              : this.activeTab === 'mic'
+                ? this.renderMicTab()
+                : this.activeTab === 'audio'
+                  ? this.renderAudioTab()
+                  : this.renderSoundTab(alignedBpm)}
           </div>
 
           <div class="modal-footer">

@@ -70,6 +70,11 @@ import {
   analyzeAudioRhythm,
   computeAlignedBreathBpm,
 } from './core/breath-audio-analyzer';
+import {
+  BreathMicDetector,
+  createInitialBreathMicSnapshot,
+  type BreathMicSnapshot,
+} from './core/breath-mic-detector';
 import type { AudioGuideUiState } from './components/breath-modal';
 
 // Component Type Imports for querySelectors and events (adjust paths if they export types differently)
@@ -640,6 +645,10 @@ class PromptDj extends LitElement {
       border-color: rgba(245, 158, 11, 0.5);
       color: #fef3c7;
     }
+    .breath-live-btn.mic-live {
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #bae6fd;
+    }
   `;
 
   @property({
@@ -785,6 +794,11 @@ class PromptDj extends LitElement {
   private breathEngine?: BreathEngine;
   private lastBreathUiRenderMs = 0;
   private lastBreathUiPhase: BreathPhase = 'inhale';
+
+  @state() private micBreathState: BreathMicSnapshot = createInitialBreathMicSnapshot();
+  private breathMicDetector?: BreathMicDetector;
+  private lastMicUiRenderMs = 0;
+  private lastMicPhase = '';
 
   @state() private audioGuideState: AudioGuideUiState = {
     fileName: null,
@@ -1064,6 +1078,7 @@ class PromptDj extends LitElement {
     clearTimeout(this.vinylFadeOutTimerId);
     this._cleanupDictaphone();
     this._stopAudioGuidePlayback(true);
+    this.breathMicDetector?.destroy();
     this.breathEngine?.destroy();
     this._stopBackgroundAudio();
 
@@ -3821,6 +3836,84 @@ class PromptDj extends LitElement {
       },
     );
     this.breathSnapshot = this.breathEngine.getSnapshot();
+
+    this.breathMicDetector = new BreathMicDetector(this.audioContext, {
+      onSnapshot: (snap) => {
+        if (snap.active && snap.mode === 'live' && !snap.calibrating) {
+          this.breathEngine?.setExternalEnvelope('wave', snap.breathWaveLevel);
+        } else if (!snap.active) {
+          if (!this.audioGuideState.isPlaying || this.audioGuideState.followMode === 'off') {
+            this.breathEngine?.setExternalEnvelope('off', null);
+          }
+        }
+
+        const nowMs = performance.now();
+        const phaseChanged = snap.phase !== this.lastMicPhase;
+        const minInterval = this.isBreathModalOpen ? 50 : 220;
+        if (
+          !snap.active ||
+          phaseChanged ||
+          Boolean(snap.error) ||
+          nowMs - this.lastMicUiRenderMs >= minInterval
+        ) {
+          this.lastMicUiRenderMs = nowMs;
+          this.lastMicPhase = snap.phase;
+          this.micBreathState = snap;
+        }
+      },
+      onMeasureComplete: (result) => {
+        if (this.breathMicDetector) {
+          this.micBreathState = this.breathMicDetector.getSnapshot();
+        }
+        if (!this.audioGuideState.isPlaying || this.audioGuideState.followMode === 'off') {
+          this.breathEngine?.setExternalEnvelope('off', null);
+        }
+        if (result.inhale !== null && result.exhale !== null) {
+          this.breathConfig = {
+            ...this.breathConfig,
+            inhale: result.inhale,
+            holdIn: 0,
+            exhale: result.exhale,
+            holdOut: result.pause && result.pause >= 1.5 ? result.pause : 0,
+          };
+          saveStoredBreathConfig(this.breathConfig);
+          this.breathEngine?.setConfig(this.breathConfig);
+          if (this.breathConfig.autoSyncBpm) {
+            const aligned = computeAlignedBreathBpm(
+              this.breathConfig.inhale,
+              this.breathConfig.holdIn,
+              this.breathConfig.exhale,
+              this.breathConfig.holdOut,
+            );
+            if (aligned !== this.currentBpm) {
+              this._applyBreathBpm(aligned, false);
+            }
+          }
+          if (this.playbackState === 'playing') {
+            this.breathEngine?.start();
+          } else if (this.breathEngine) {
+            this.breathSnapshot = this.breathEngine.getSnapshot();
+          }
+          const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+          this.toastMessage.show(
+            `Замер завершён: ${fmt(result.inhale)}·${fmt(result.exhale)} с (микрофон выключен)`,
+          );
+        } else {
+          this.toastMessage.show(
+            'Вдохи не распознаны — попробуйте ближе к микрофону или кнопки вручную',
+          );
+        }
+      },
+    });
+  }
+
+  private openBreathModal() {
+    this.isBreathModalOpen = true;
+    this.breathMicDetector?.refreshDevices().then(() => {
+      if (this.breathMicDetector) {
+        this.micBreathState = this.breathMicDetector.getSnapshot();
+      }
+    }).catch(() => {});
   }
 
   private async _handleBreathPhaseChange(phase: BreathPhase, duration: number) {
@@ -3873,6 +3966,9 @@ class PromptDj extends LitElement {
       if (this.audioContext.state === 'suspended') {
         this.audioContext.resume().catch(() => {});
       }
+      if (this.breathMicDetector?.getSnapshot().active) {
+        this.breathMicDetector.stop(true);
+      }
       this.breathEngine.start();
       if (this.breathConfig.autoSyncBpm) {
         const aligned = computeAlignedBreathBpm(
@@ -3891,6 +3987,84 @@ class PromptDj extends LitElement {
           ? `${c.inhale}·${c.holdIn}·${c.exhale}${c.holdOut > 0 ? `·${c.holdOut}` : ''}`
           : `${c.inhale}·${c.exhale}`;
       this.toastMessage.show(`Дыхание запущено (${label} с)`);
+    }
+  }
+
+  private async handleBreathMicStart(e: CustomEvent<{ mode: 'measure' | 'live' }>) {
+    if (!this.breathMicDetector) return;
+    if (this.audioGuideState.isRecording) {
+      this.handleAudioGuideRecordCancel();
+    }
+    if (this.breathEngine?.isActive()) {
+      this.breathEngine.stop();
+    }
+    if (e.detail.mode === 'live' && this.audioGuideState.isPlaying && this.audioGuideState.followMode !== 'off') {
+      this.audioGuideState = { ...this.audioGuideState, followMode: 'off' };
+    }
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+    const ok = await this.breathMicDetector.start({ mode: e.detail.mode });
+    this.micBreathState = this.breathMicDetector.getSnapshot();
+    if (ok) {
+      this.toastMessage.show(
+        e.detail.mode === 'measure'
+          ? 'Замер дыхания запущен — дышите спокойно'
+          : 'Постоянный контроль дыхания по микрофону включён',
+      );
+    }
+  }
+
+  private handleBreathMicStop() {
+    this.breathMicDetector?.stop(true);
+    if (this.breathMicDetector) {
+      this.micBreathState = this.breathMicDetector.getSnapshot();
+    }
+    if (!this.audioGuideState.isPlaying || this.audioGuideState.followMode === 'off') {
+      this.breathEngine?.setExternalEnvelope('off', null);
+    }
+    this.toastMessage.show('Контроль дыхания по микрофону остановлен');
+  }
+
+  private handleBreathMicFinishMeasure() {
+    this.breathMicDetector?.finishMeasurementNow();
+  }
+
+  private handleBreathMicRecalibrate() {
+    this.breathMicDetector?.recalibrate();
+    if (this.breathMicDetector) {
+      this.micBreathState = this.breathMicDetector.getSnapshot();
+    }
+  }
+
+  private handleBreathMicMark(e: CustomEvent<{ phase: 'inhale' | 'exhale' }>) {
+    this.breathMicDetector?.markPhase(e.detail.phase);
+    if (this.breathMicDetector) {
+      this.micBreathState = this.breathMicDetector.getSnapshot();
+    }
+  }
+
+  private handleBreathMicSettings(
+    e: CustomEvent<{
+      measureDurationSec?: number;
+      sensitivity?: number;
+      speakerEchoMode?: boolean;
+      selectedDeviceId?: string;
+    }>,
+  ) {
+    if (!this.breathMicDetector) return;
+    const prevSnap = this.breathMicDetector.getSnapshot();
+    const needsRestart =
+      prevSnap.active &&
+      (e.detail.selectedDeviceId !== undefined || e.detail.speakerEchoMode !== undefined);
+    this.breathMicDetector.updateSettings(e.detail);
+    this.micBreathState = this.breathMicDetector.getSnapshot();
+    if (needsRestart && (prevSnap.mode === 'measure' || prevSnap.mode === 'live')) {
+      this.breathMicDetector.start({ mode: prevSnap.mode }).then(() => {
+        if (this.breathMicDetector) {
+          this.micBreathState = this.breathMicDetector.getSnapshot();
+        }
+      });
     }
   }
 
@@ -4021,6 +4195,10 @@ class PromptDj extends LitElement {
       return;
     }
 
+    // Stop active mic breath detector so microphone stream isn't contended
+    if (this.breathMicDetector?.getSnapshot().active) {
+      this.breathMicDetector.stop(true);
+    }
     // Pause active audio guide so the microphone captures a clean take
     if (this.audioGuideState.isPlaying) {
       this._pauseAudioGuidePlayback();
@@ -4413,7 +4591,10 @@ class PromptDj extends LitElement {
       this.audioGuideIntervalId = undefined;
     }
     this.audioGuideSmoothedEnv = 0;
-    this.breathEngine?.setExternalEnvelope('off', null);
+    const isMicLiveActive = this.micBreathState.active && this.micBreathState.mode === 'live';
+    if (!isMicLiveActive) {
+      this.breathEngine?.setExternalEnvelope('off', null);
+    }
     this.audioGuideState = {
       ...this.audioGuideState,
       isPlaying: false,
@@ -4431,7 +4612,10 @@ class PromptDj extends LitElement {
       this.audioGuideOffsetSec = 0;
     }
     this.audioGuideSmoothedEnv = 0;
-    this.breathEngine?.setExternalEnvelope('off', null);
+    const isMicLiveActive = this.micBreathState.active && this.micBreathState.mode === 'live';
+    if (!isMicLiveActive) {
+      this.breathEngine?.setExternalEnvelope('off', null);
+    }
     if (this.audioGuideState.isPlaying || (resetOffset && this.audioGuideState.currentTime !== 0)) {
       this.audioGuideState = {
         ...this.audioGuideState,
@@ -4445,24 +4629,27 @@ class PromptDj extends LitElement {
     if (!this.audioGuideState.isPlaying || !this.audioGuideBuffer) return;
     const currentTime = this._getCurrentAudioGuideTime();
 
-    // Update live envelope modulation when user picked 'wave' or 'duck'
+    // Update live envelope modulation when user picked 'wave' or 'duck' (unless live mic is driving it)
+    const isMicLiveActive = this.micBreathState.active && this.micBreathState.mode === 'live';
     const mode = this.audioGuideState.followMode;
-    if (mode !== 'off') {
-      this.audioGuideAnalyser.getFloatTimeDomainData(this.audioGuideTimeData);
-      let sum = 0;
-      for (let i = 0; i < this.audioGuideTimeData.length; i++) {
-        const s = this.audioGuideTimeData[i];
-        sum += s * s;
+    if (!isMicLiveActive) {
+      if (mode !== 'off') {
+        this.audioGuideAnalyser.getFloatTimeDomainData(this.audioGuideTimeData);
+        let sum = 0;
+        for (let i = 0; i < this.audioGuideTimeData.length; i++) {
+          const s = this.audioGuideTimeData[i];
+          sum += s * s;
+        }
+        const rms = Math.sqrt(sum / this.audioGuideTimeData.length);
+        // Scale RMS softly into 0..1 perceptual range
+        const normalized = Math.min(1, rms * 3.8);
+        const smoothing = mode === 'duck' ? 0.35 : 0.16;
+        this.audioGuideSmoothedEnv =
+          this.audioGuideSmoothedEnv * (1 - smoothing) + normalized * smoothing;
+        this.breathEngine?.setExternalEnvelope(mode, this.audioGuideSmoothedEnv);
+      } else {
+        this.breathEngine?.setExternalEnvelope('off', null);
       }
-      const rms = Math.sqrt(sum / this.audioGuideTimeData.length);
-      // Scale RMS softly into 0..1 perceptual range
-      const normalized = Math.min(1, rms * 3.8);
-      const smoothing = mode === 'duck' ? 0.35 : 0.16;
-      this.audioGuideSmoothedEnv =
-        this.audioGuideSmoothedEnv * (1 - smoothing) + normalized * smoothing;
-      this.breathEngine?.setExternalEnvelope(mode, this.audioGuideSmoothedEnv);
-    } else {
-      this.breathEngine?.setExternalEnvelope('off', null);
     }
 
     // Re-render waveform playhead smoothly when modal is open, or lightly for badge when closed
@@ -4614,8 +4801,9 @@ class PromptDj extends LitElement {
           <breath-button
               .active=${this.breathSnapshot.running}
               .audioGuideActive=${this.audioGuideState.isPlaying}
-              @click=${() => this.isBreathModalOpen = true}
-              title="Ритм дыхания для медитации и свой аудио-ритм (диктофон / MP3)"></breath-button>
+              .micLiveActive=${this.micBreathState.active && this.micBreathState.mode === 'live'}
+              @click=${() => this.openBreathModal()}
+              title="Ритм дыхания для медитации, микрофон и свой аудио-ритм (диктофон / MP3)"></breath-button>
           <reset-button @click=${this.handleReset} title="Reset Settings and Audio"></reset-button>
           <settings-button @click=${() => this.isSettingsModalOpen = true} title="Open Settings"></settings-button>
           <info-button @click=${() => this.isInfoModalOpen = true} title="Справка & Вики (F.A.Q. и руководство)"></info-button>
@@ -4662,14 +4850,20 @@ class PromptDj extends LitElement {
               <span class="sleep-time">${this.formatSleepTimer(this.sleepTimerRemainingSeconds)}</span>
             </div>
           ` : ''}
-          ${this.breathSnapshot.running || this.audioGuideState.isPlaying ? html`
+          ${this.breathSnapshot.running || this.audioGuideState.isPlaying || this.micBreathState.active ? html`
             <button
-              class="breath-live-btn ${this.breathSnapshot.running ? `phase-${this.breathSnapshot.phase}` : ''}"
-              @click=${() => (this.isBreathModalOpen = true)}
+              class="breath-live-btn ${this.micBreathState.active ? 'mic-live' : this.breathSnapshot.running ? `phase-${this.breathSnapshot.phase}` : ''}"
+              @click=${() => this.openBreathModal()}
               title="Открыть панель дыхания и аудио-ритма">
-              ${this.breathSnapshot.running
-                ? html`<span>${this.breathSnapshot.phaseLabel}</span><span>·</span><span>${this.breathSnapshot.phaseRemaining >= 10 ? Math.ceil(this.breathSnapshot.phaseRemaining) : this.breathSnapshot.phaseRemaining.toFixed(1)} с</span>`
-                : html`<span>Аудио-ритм</span><span>·</span><span>${this.formatSleepTimer(Math.floor(this.audioGuideState.currentTime))}</span>`}
+              ${this.micBreathState.active
+                ? this.micBreathState.calibrating
+                  ? html`<span>Калибровка</span><span>·</span><span>${Math.ceil(this.micBreathState.calibrationRemainingSec)} с</span>`
+                  : this.micBreathState.mode === 'measure'
+                    ? html`<span>Замер</span><span>·</span><span>${Math.ceil(this.micBreathState.measureRemainingSec)} с</span>`
+                    : html`<span>Микрофон</span><span>·</span><span>${this.micBreathState.phaseLabel}</span>`
+                : this.breathSnapshot.running
+                  ? html`<span>${this.breathSnapshot.phaseLabel}</span><span>·</span><span>${this.breathSnapshot.phaseRemaining >= 10 ? Math.ceil(this.breathSnapshot.phaseRemaining) : this.breathSnapshot.phaseRemaining.toFixed(1)} с</span>`
+                  : html`<span>Аудио-ритм</span><span>·</span><span>${this.formatSleepTimer(Math.floor(this.audioGuideState.currentTime))}</span>`}
             </button>
           ` : ''}
         </div>
@@ -4745,12 +4939,19 @@ class PromptDj extends LitElement {
         .customPresets=${this.customBreathPresets}
         .currentAppBpm=${this.currentBpm}
         .audioGuide=${this.audioGuideState}
+        .micBreath=${this.micBreathState}
         @closed=${() => (this.isBreathModalOpen = false)}
         @breath-config-changed=${this.handleBreathConfigChanged}
         @breath-toggle=${this.handleBreathToggle}
         @breath-sync-bpm=${(e: CustomEvent<{ bpm: number }>) => this._applyBreathBpm(e.detail.bpm, true)}
         @breath-save-preset=${this.handleBreathSavePreset}
         @breath-delete-preset=${this.handleBreathDeletePreset}
+        @breath-mic-start=${this.handleBreathMicStart}
+        @breath-mic-stop=${this.handleBreathMicStop}
+        @breath-mic-finish-measure=${this.handleBreathMicFinishMeasure}
+        @breath-mic-recalibrate=${this.handleBreathMicRecalibrate}
+        @breath-mic-mark=${this.handleBreathMicMark}
+        @breath-mic-settings=${this.handleBreathMicSettings}
         @audio-guide-upload=${this.handleAudioGuideUpload}
         @audio-guide-remove=${this.handleAudioGuideRemove}
         @audio-guide-toggle=${this.handleAudioGuideToggle}

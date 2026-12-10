@@ -12,11 +12,13 @@ import { IconButton } from './icon-button';
 export class BreathButton extends IconButton {
   @property({ type: Boolean, reflect: true }) active = false;
   @property({ type: Boolean, reflect: true }) audioGuideActive = false;
+  @property({ type: Boolean, reflect: true }) micLiveActive = false;
 
   static override styles = [
     IconButton.styles,
     css`
-      :host([active]) .breath-outer {
+      :host([active]) .breath-outer,
+      :host([micLiveActive]) .breath-outer {
         animation: breathRingSlow 5s ease-in-out infinite;
         transform-origin: 70px 56px;
       }
@@ -31,7 +33,8 @@ export class BreathButton extends IconButton {
         }
       }
       @media (prefers-reduced-motion: reduce) {
-        :host([active]) .breath-outer {
+        :host([active]) .breath-outer,
+        :host([micLiveActive]) .breath-outer {
           animation: none;
         }
       }
@@ -39,16 +42,20 @@ export class BreathButton extends IconButton {
   ];
 
   override renderIcon() {
-    const strokeColor = this.active
-      ? '#2dd4bf'
-      : this.audioGuideActive
-        ? '#818cf8'
-        : '#FEFEFE';
-    const innerFill = this.active
-      ? 'rgba(45, 212, 191, 0.25)'
-      : this.audioGuideActive
-        ? 'rgba(129, 140, 248, 0.25)'
-        : 'none';
+    const strokeColor = this.micLiveActive
+      ? '#38bdf8'
+      : this.active
+        ? '#2dd4bf'
+        : this.audioGuideActive
+          ? '#818cf8'
+          : '#FEFEFE';
+    const innerFill = this.micLiveActive
+      ? 'rgba(56, 189, 248, 0.25)'
+      : this.active
+        ? 'rgba(45, 212, 191, 0.25)'
+        : this.audioGuideActive
+          ? 'rgba(129, 140, 248, 0.25)'
+          : 'none';
 
     return svg`
       <g>

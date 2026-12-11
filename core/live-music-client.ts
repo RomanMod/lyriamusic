@@ -4,6 +4,7 @@
  */
 
 import { pushDebugLog, setDebugTransport } from './debug-log';
+import { resolveApiOrigin } from '../utils';
 import type {
   LiveMusicGenerationConfig,
   LiveMusicServerMessage,
@@ -44,8 +45,10 @@ interface PendingAck {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const LIVE_MUSIC_MODEL = 'lyria-realtime-exp';
 const WS_HANDSHAKE_TIMEOUT_MS = 8_000;
 const SSE_CONNECT_TIMEOUT_MS = 20_000;
+const DIRECT_CONNECT_TIMEOUT_MS = 20_000;
 const COMMAND_TIMEOUT_MS = 15_000;
 const WS_APP_PING_INTERVAL_MS = 12_000;
 
@@ -53,34 +56,58 @@ const WS_APP_PING_INTERVAL_MS = 12_000;
 // remember it so reconnects switch straight to HTTPS SSE.
 let wsUpgradeBlockedInSession = false;
 
+function getDirectBuildApiKey(): string {
+  const raw = String((import.meta as any).env?.VITE_GEMINI_API_KEY || '').trim();
+  if (!raw || raw === 'MY_GEMINI_API_KEY') return '';
+  return raw;
+}
+
 function getNormalizedBase(): string {
   const rawBase: string = (import.meta as any).env?.BASE_URL || '/';
   return rawBase.replace(/\/+$/, '');
 }
 
-function getHttpApiBaseCandidates(): string[] {
-  const origin = window.location.origin;
+function getHttpApiBaseCandidates(): { candidates: string[]; apiOrigin: string; isCrossOrigin: boolean } {
+  const apiOrigin = resolveApiOrigin();
+  const isCrossOrigin = apiOrigin !== window.location.origin;
   const normBase = getNormalizedBase();
-  let pageDirUrl = origin;
-  try {
-    const dir = new URL('.', window.location.href).toString().replace(/\/+$/, '');
-    pageDirUrl = dir;
-  } catch {
-    // Ignore URL parse error
+
+  const candidates: string[] = [
+    `${apiOrigin}${normBase}`,
+    `${apiOrigin}`,
+  ];
+
+  if (!isCrossOrigin) {
+    try {
+      const dir = new URL('.', window.location.href).toString().replace(/\/+$/, '');
+      candidates.push(dir);
+    } catch {
+      // Ignore URL parse error
+    }
   }
 
-  return Array.from(
-    new Set([
-      `${origin}${normBase}`,
-      `${origin}`,
-      pageDirUrl,
-    ]),
-  );
+  return {
+    candidates: Array.from(new Set(candidates)),
+    apiOrigin,
+    isCrossOrigin,
+  };
 }
 
 function buildLiveMusicWsUrl(): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}${getNormalizedBase()}/api/live-music`;
+  const apiOrigin = resolveApiOrigin();
+  const parsed = new URL(apiOrigin);
+  const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProtocol}//${parsed.host}${getNormalizedBase()}/api/live-music`;
+}
+
+function isStaticHostingWithoutBackend(): boolean {
+  const host = window.location.hostname.toLowerCase();
+  const apiOrigin = resolveApiOrigin();
+  return apiOrigin === window.location.origin && (
+    host.endsWith('.github.io') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
 }
 
 function dispatchServerPayload(
@@ -96,6 +123,143 @@ function dispatchServerPayload(
       });
     },
   );
+}
+
+async function connectViaDirectBrowserSdk(
+  callbacks: LiveMusicCallbacks,
+  apiKey: string,
+): Promise<ClientLiveMusicSession> {
+  setDebugTransport('Direct Gemini WS (connecting)');
+  pushDebugLog('info', 'net', 'Connecting directly to Gemini Live Music from static GitHub Pages build');
+
+  const { GoogleGenAI } = await import('@google/genai');
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1alpha',
+  });
+
+  return new Promise<ClientLiveMusicSession>((resolve, reject) => {
+    let isConnected = false;
+    let isSettled = false;
+    let closeEmitted = false;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimer = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    };
+
+    const emitCloseOnce = (event: LiveMusicCloseEvent) => {
+      if (closeEmitted) return;
+      closeEmitted = true;
+      callbacks.onclose?.(event);
+    };
+
+    connectTimer = setTimeout(() => {
+      if (!isSettled) {
+        isSettled = true;
+        pushDebugLog('error', 'net', 'Direct Gemini connection timed out');
+        reject(new Error('Превышено время ожидания прямого подключения к Gemini'));
+      }
+    }, DIRECT_CONNECT_TIMEOUT_MS);
+
+    ai.live.music
+      .connect({
+        model: LIVE_MUSIC_MODEL,
+        callbacks: {
+          onmessage: (serverMessage) => {
+            dispatchServerPayload(callbacks, serverMessage);
+          },
+          onerror: (e: any) => {
+            const msg = e?.message || e?.error?.message || 'WebSocket error event';
+            pushDebugLog('error', 'ws', `Direct Gemini WS error: ${msg}`);
+            if (!isSettled) {
+              isSettled = true;
+              clearTimer();
+              reject(new Error(msg));
+              return;
+            }
+            callbacks.onerror?.({ type: 'error', message: msg });
+          },
+          onclose: (e: any) => {
+            const code = typeof e?.code === 'number' ? e.code : 1006;
+            const reason = typeof e?.reason === 'string' ? e.reason : '';
+            const wasClean = typeof e?.wasClean === 'boolean' ? e.wasClean : false;
+            pushDebugLog('warn', 'ws', `Direct Gemini WS closed: code=${code}, reason="${reason}"`);
+            if (!isSettled) {
+              isSettled = true;
+              clearTimer();
+              reject(new Error(reason || `Соединение закрыто (код ${code})`));
+              return;
+            }
+            if (isConnected) {
+              emitCloseOnce({ code, reason, wasClean });
+            }
+          },
+        },
+      })
+      .then((upstreamSession) => {
+        if (isSettled) {
+          try {
+            upstreamSession.close();
+          } catch {
+            // Ignore close failure
+          }
+          return;
+        }
+        isSettled = true;
+        isConnected = true;
+        clearTimer();
+        setDebugTransport('Direct Gemini WS');
+        pushDebugLog('success', 'ws', 'Direct Gemini Live Music connected');
+
+        const wrappedSession: ClientLiveMusicSession = {
+          get conn() {
+            const rs = (upstreamSession as any).conn?.readyState;
+            return { readyState: typeof rs === 'number' ? rs : 1 };
+          },
+          setWeightedPrompts(params) {
+            return upstreamSession.setWeightedPrompts(params);
+          },
+          setMusicGenerationConfig(params) {
+            return upstreamSession.setMusicGenerationConfig(params);
+          },
+          play() {
+            upstreamSession.play();
+          },
+          pause() {
+            upstreamSession.pause();
+          },
+          stop() {
+            upstreamSession.stop();
+          },
+          resetContext() {
+            upstreamSession.resetContext();
+          },
+          close() {
+            closeEmitted = true;
+            try {
+              upstreamSession.close();
+            } catch {
+              // Ignore close errors
+            }
+          },
+        };
+
+        resolve(wrappedSession);
+      })
+      .catch((err: any) => {
+        if (isSettled) return;
+        isSettled = true;
+        clearTimer();
+        const msg = err instanceof Error ? err.message : String(err);
+        setDebugTransport('error');
+        pushDebugLog('error', 'ws', `Direct Gemini connect failed: ${msg}`);
+        reject(new Error(msg));
+      });
+  });
 }
 
 function connectViaWebSocket(
@@ -396,11 +560,16 @@ function connectViaSse(
   callbacks: LiveMusicCallbacks,
 ): Promise<ClientLiveMusicSession> {
   return new Promise<ClientLiveMusicSession>((resolve, reject) => {
-    const baseCandidates = getHttpApiBaseCandidates();
+    const { candidates: baseCandidates, apiOrigin, isCrossOrigin } = getHttpApiBaseCandidates();
+    const fetchCredentials: RequestCredentials = isCrossOrigin ? 'omit' : 'same-origin';
     let activeApiBase = baseCandidates[0];
 
     setDebugTransport('HTTPS SSE (connecting)');
-    pushDebugLog('info', 'sse', 'Starting HTTPS SSE fallback', { candidates: baseCandidates });
+    pushDebugLog('info', 'sse', 'Starting HTTPS SSE fallback', {
+      apiOrigin,
+      isCrossOrigin,
+      candidates: baseCandidates,
+    });
 
     const abortController = new AbortController();
     let sessionId = '';
@@ -452,7 +621,7 @@ function connectViaSse(
           fetch(`${activeApiBase}/api/live-music/close`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
+            credentials: fetchCredentials,
             keepalive: true,
             body: JSON.stringify({ sessionId }),
           }).catch(() => {});
@@ -473,7 +642,7 @@ function connectViaSse(
         const res = await fetch(cmdUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
+          credentials: fetchCredentials,
           body: JSON.stringify({ ...payload, sessionId }),
           signal: controller.signal,
         });
@@ -560,7 +729,7 @@ function connectViaSse(
             isSettled = true;
             isConnected = true;
             clearConnectTimer();
-            setDebugTransport('HTTPS SSE');
+            setDebugTransport(isCrossOrigin ? 'HTTPS SSE (remote)' : 'HTTPS SSE');
             pushDebugLog('success', 'sse', `SSE stream connected via ${activeApiBase}`);
             resolve(session);
           }
@@ -606,7 +775,7 @@ function connectViaSse(
       }
     };
 
-    // Prefer fetch() + ReadableStream (sends cookies & probes candidate routes cleanly on 404)
+    // Prefer fetch() + ReadableStream (supports cross-origin CORS & probes candidate routes cleanly on 404)
     if (typeof fetch === 'function' && typeof ReadableStream !== 'undefined') {
       (async () => {
         try {
@@ -620,7 +789,7 @@ function connectViaSse(
             const res = await fetch(candidateUrl, {
               method: 'GET',
               headers: { Accept: 'text/event-stream' },
-              credentials: 'same-origin',
+              credentials: fetchCredentials,
               cache: 'no-store',
               signal: abortController.signal,
             });
@@ -652,7 +821,6 @@ function connectViaSse(
 
             lastAttemptDetail = `${res.status} (${candidateUrl})`;
 
-            // Try next candidate on 404 or HTML fallback page
             if (res.status !== 404 && ct.includes('text/event-stream')) {
               throw new Error(`Сервер вернул ошибку ${res.status}`);
             }
@@ -662,7 +830,13 @@ function connectViaSse(
           }
 
           if (!response) {
-            throw new Error(`Сервер вернул 404 (${lastAttemptDetail}). Откройте «Логи» в углу экрана.`);
+            const notFoundErr = new Error(
+              isStaticHostingWithoutBackend()
+                ? 'На GitHub Pages запущен статический сайт без сервера и без VITE_GEMINI_API_KEY в секретах сборки.'
+                : `Сервер вернул 404 (${lastAttemptDetail}). Откройте «Логи» в углу экрана.`,
+            ) as Error & { is404?: boolean };
+            notFoundErr.is404 = true;
+            throw notFoundErr;
           }
 
           if (!response.body) {
@@ -722,7 +896,8 @@ function connectViaSse(
           pushDebugLog('error', 'sse', `SSE transport failed: ${msg}`);
           if (!isSettled) {
             isSettled = true;
-            reject(new Error(msg));
+            const outErr = err instanceof Error ? err : new Error(msg);
+            reject(outErr);
           } else if (isConnected) {
             emitCloseOnce({ code: 1006, reason: msg, wasClean: false });
           }
@@ -735,7 +910,7 @@ function connectViaSse(
     if (typeof EventSource !== 'undefined') {
       const esUrl = `${activeApiBase}/api/live-music/sse`;
       pushDebugLog('info', 'sse', `Trying native EventSource: ${esUrl}`);
-      const es = new EventSource(esUrl, { withCredentials: true });
+      const es = new EventSource(esUrl, { withCredentials: !isCrossOrigin });
       eventSourceFallback = es;
       es.onmessage = (evt: MessageEvent) => {
         if (typeof evt.data === 'string') {
@@ -764,16 +939,39 @@ function connectViaSse(
 export async function connectLiveMusicSession(
   callbacks: LiveMusicCallbacks,
 ): Promise<ClientLiveMusicSession> {
+  const directApiKey = getDirectBuildApiKey();
+  const hasRemoteServer = resolveApiOrigin() !== window.location.origin;
+
+  // On static hosting (e.g. GitHub Pages) without an external server configured,
+  // connect directly via the browser SDK when VITE_GEMINI_API_KEY was provided at build time.
+  if (!hasRemoteServer && isStaticHostingWithoutBackend() && directApiKey) {
+    return connectViaDirectBrowserSdk(callbacks, directApiKey);
+  }
+
   if (wsUpgradeBlockedInSession) {
     pushDebugLog('info', 'net', 'WS marked blocked in session, using HTTPS SSE directly');
-    return connectViaSse(callbacks);
+    try {
+      return await connectViaSse(callbacks);
+    } catch (sseErr: any) {
+      if (sseErr?.is404 && directApiKey) {
+        return connectViaDirectBrowserSdk(callbacks, directApiKey);
+      }
+      throw sseErr;
+    }
   }
 
   try {
     return await connectViaWebSocket(callbacks);
   } catch (err: any) {
     if (err?.wsFallbackEligible) {
-      return connectViaSse(callbacks);
+      try {
+        return await connectViaSse(callbacks);
+      } catch (sseErr: any) {
+        if (sseErr?.is404 && directApiKey) {
+          return connectViaDirectBrowserSdk(callbacks, directApiKey);
+        }
+        throw sseErr;
+      }
     }
     throw err;
   }

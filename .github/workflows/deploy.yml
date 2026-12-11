@@ -40,7 +40,8 @@ jobs:
       - name: Build project
         run: npm run build # This uses your vite.config.ts
         env:
-          VITE_GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }} # Inject API key during build
+          VITE_GEMINI_API_KEY: ${{ secrets.VITE_GEMINI_API_KEY }}
+          VITE_API_ORIGIN: ${{ vars.VITE_API_ORIGIN || secrets.VITE_API_ORIGIN }}
           VITE_GA_MEASUREMENT_ID: ${{ secrets.VITE_GA_MEASUREMENT_ID }} # Inject GA4 Measurement ID
 
       - name: Copy static assets

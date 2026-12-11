@@ -158,6 +158,65 @@ function getUnusedRandomColor(usedColors: string[]): string {
   return availableColors[Math.floor(Math.random() * availableColors.length)];
 }
 
+const API_ORIGIN_STORAGE_KEY = 'promptdj_api_origin';
+
+function sanitizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return '';
+}
+
+function resolveApiOrigin(): string {
+  if (typeof window === 'undefined') return '';
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const paramVal = params.get('api') || params.get('backend') || '';
+    if (paramVal === 'reset' || paramVal === 'clear' || paramVal === 'self') {
+      try {
+        localStorage.removeItem(API_ORIGIN_STORAGE_KEY);
+      } catch {
+        // Ignore storage error
+      }
+    } else if (paramVal) {
+      const valid = sanitizeOrigin(paramVal);
+      if (valid) {
+        try {
+          localStorage.setItem(API_ORIGIN_STORAGE_KEY, valid);
+        } catch {
+          // Ignore storage error
+        }
+        return valid;
+      }
+    }
+  } catch {
+    // Ignore URLSearchParams error
+  }
+
+  try {
+    const stored = localStorage.getItem(API_ORIGIN_STORAGE_KEY);
+    if (stored) {
+      const valid = sanitizeOrigin(stored);
+      if (valid) return valid;
+    }
+  } catch {
+    // Ignore storage error
+  }
+
+  const envOrigin = sanitizeOrigin(String((import.meta as any).env?.VITE_API_ORIGIN || ''));
+  if (envOrigin) return envOrigin;
+
+  return window.location.origin;
+}
+
 /**
  * Checks for a live internet connection by making a lightweight request.
  * @returns {Promise<boolean>} True if the connection is likely available, false otherwise.
@@ -167,13 +226,24 @@ async function checkInternetConnection(): Promise<boolean> {
     return false;
   }
   try {
+    const apiOrigin = resolveApiOrigin();
+    const isCrossOrigin = typeof window !== 'undefined' && apiOrigin !== window.location.origin;
     const rawBase: string = (import.meta as any).env?.BASE_URL || '/';
     const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
-    const response = await fetch(`${base}api/health`, {
+    const response = await fetch(`${apiOrigin}${base}api/health`, {
       method: 'HEAD',
+      credentials: isCrossOrigin ? 'omit' : 'same-origin',
       cache: 'no-store'
     });
-    return response.ok || response.status === 304;
+    if (response.ok || response.status === 304) {
+      return true;
+    }
+    // Static hosts like GitHub Pages do not have /api/health (return 404); verify site root instead
+    if (response.status === 404 && !isCrossOrigin) {
+      const rootRes = await fetch(base, { method: 'HEAD', cache: 'no-store' });
+      if (rootRes.ok || rootRes.status === 304) return true;
+    }
+    throw new Error(`Health check status ${response.status}`);
   } catch {
     try {
       await fetch('https://www.google.com/generate_204', {
@@ -190,4 +260,4 @@ async function checkInternetConnection(): Promise<boolean> {
 }
 
 
-export {createGenAiBlob as createBlob, decode, decodeAudioData, encode, pcmToWav, downloadBlob, throttle, getUnusedRandomColor, checkInternetConnection};
+export {createGenAiBlob as createBlob, decode, decodeAudioData, encode, pcmToWav, downloadBlob, throttle, getUnusedRandomColor, checkInternetConnection, resolveApiOrigin};

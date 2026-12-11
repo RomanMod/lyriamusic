@@ -317,6 +317,20 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb', type: ['application/json', 'text/plain'] }));
 
+  // Allow cross-origin static deployments (e.g. GitHub Pages / Telegram Mini App)
+  // to call the backend API & SSE endpoints cleanly.
+  app.use(['/api', `${BASE_PATH}/api`], (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   const sseSessions = new Map<string, SseSessionEntry>();
 
   // WebSocket bridge for Gemini Live Music sessions

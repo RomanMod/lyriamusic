@@ -16,6 +16,7 @@ import {
   pushDebugLog,
   subscribeDebugLogs,
 } from '../core/debug-log';
+import { resolveApiOrigin } from '../utils';
 
 @customElement('debug-log-drawer')
 export class DebugLogDrawer extends LitElement {
@@ -379,9 +380,13 @@ export class DebugLogDrawer extends LitElement {
   private async handleRunProbe() {
     if (this.probing) return;
     this.probing = true;
+    const apiOrigin = resolveApiOrigin();
+    const isCrossOrigin = apiOrigin !== window.location.origin;
     pushDebugLog('info', 'diag', 'Запуск проверки маршрутов с устройства...', {
       href: window.location.href,
       origin: window.location.origin,
+      apiOrigin,
+      isCrossOrigin,
       pathname: window.location.pathname,
       baseURI: document.baseURI,
     });
@@ -390,11 +395,10 @@ export class DebugLogDrawer extends LitElement {
     const normBase = rawBase.replace(/\/+$/, '');
     const urlsToTest = Array.from(
       new Set([
-        `${window.location.origin}${normBase}/api/health`,
-        `${window.location.origin}/api/health`,
-        new URL('api/health', window.location.href).toString(),
-        `${window.location.origin}${normBase}/api/live-music/cmd`,
-        `${window.location.origin}/api/live-music/cmd`,
+        `${apiOrigin}${normBase}/api/health`,
+        `${apiOrigin}/api/health`,
+        `${apiOrigin}${normBase}/api/live-music/cmd`,
+        `${apiOrigin}/api/live-music/cmd`,
       ]),
     );
 
@@ -404,7 +408,7 @@ export class DebugLogDrawer extends LitElement {
         const res = await fetch(url, {
           method: isPostCmd ? 'POST' : 'GET',
           headers: isPostCmd ? { 'Content-Type': 'application/json' } : undefined,
-          credentials: 'same-origin',
+          credentials: isCrossOrigin ? 'omit' : 'same-origin',
           cache: 'no-store',
           body: isPostCmd ? JSON.stringify({ sessionId: 'diag-probe', type: 'ping' }) : undefined,
         });
@@ -479,6 +483,7 @@ export class DebugLogDrawer extends LitElement {
               <span class="meta-tag">Сборка: <strong>${BUILD_DATE}</strong></span>
               <span class="meta-tag">Дата: <strong>${nowDateStr}</strong></span>
               <span class="meta-tag">Канал: <strong>${this.transport}</strong></span>
+              <span class="meta-tag">API: <strong>${resolveApiOrigin()}</strong></span>
             </div>
             <div class="toolbar">
               <button

@@ -1296,8 +1296,9 @@ class PromptDj extends LitElement {
         audio.setAttribute('webkit-playsinline', '');
         audio.loop = true;
         audio.preload = 'auto';
-        // Valid 0.5-second 8kHz 8-bit mono silent PCM WAV (uncompressed zeroes)
-        audio.src = 'data:audio/wav;base64,UklGRsQPAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YaAPAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA=';
+        // Valid 0.5-second 8kHz 16-bit mono silent PCM WAV via pcmToWav
+        const silentWavBlob = pcmToWav(new Uint8Array(8000), 1, 8000, 16);
+        audio.src = URL.createObjectURL(silentWavBlob);
         audio.volume = 0.001;
         audio.style.position = 'fixed';
         audio.style.top = '-9999px';
